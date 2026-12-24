@@ -30,6 +30,9 @@ final class FakeRelay
 
     public ?array $lastQr = null;
 
+    /** Every call fails, as during a relay outage. */
+    public bool $down = false;
+
     public function __construct()
     {
         $this->iphoneKey = openssl_pkey_new(['ec' => ['curve_name' => 'prime256v1']]);
@@ -46,6 +49,9 @@ final class FakeRelay
 
     public function handle(Request $request): PromiseInterface
     {
+        if ($this->down) {
+            return Http::response(['error' => 'down'], 503);
+        }
         $path = parse_url($request->url(), PHP_URL_PATH);
         $query = parse_url($request->url(), PHP_URL_QUERY);
         $uri = $path.($query ? '?'.$query : '');

@@ -1,6 +1,7 @@
 <?php
 
 use Illuminate\Foundation\Http\Middleware\VerifyCsrfToken;
+use Illuminate\Support\Facades\Exceptions;
 use Illuminate\Support\Facades\Route;
 use Odkey\Laravel\Exceptions\ApprovalDenied;
 use Odkey\Laravel\Exceptions\ApprovalRequired;
@@ -219,7 +220,10 @@ it('keeps an answer when two tabs refresh the same approval', function () {
 it('keeps an approval pending and reports it when the relay fails', function () {
     linkPhone($this);
     $approval = ask($this, 'feedback.template.publish', ['a' => 1]);
+    Exceptions::fake();
     $this->relay->down = true;
 
-    expect(Odkey::refresh($approval)->status)->toBe('pending');
+    expect(Odkey::refresh($approval)->status)->toBe('pending')
+        ->and(OdkeyApproval::find($approval->id)->status)->toBe('pending');
+    Exceptions::assertReported(RelayError::class);
 });
