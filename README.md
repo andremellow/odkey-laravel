@@ -19,6 +19,37 @@ php artisan odkey:install
 registers the app on the relay. In production put the same values in the environment (keep the key out
 of the repository) and run `php artisan odkey:register` on deploy if you rename the app.
 
+### Setting the values by hand
+
+When `.env` can't be written (a hosted environment, a secrets manager), generate the values yourself and
+put them in the environment. None of them is issued by odkey: the relay learns the id, the name and the
+**public** key when `php artisan odkey:register` runs, signed with the private key.
+
+| Variable | What it is | Format |
+| --- | --- | --- |
+| `ODKEY_SERVICE_ID` | The app's id on the relay | `svc-` and then 3 to 60 letters, digits, `.`, `_` or `-`, starting with a letter or digit (64 at most in all). Random (`svc-3f9a1c2b7d4e6f80`) or readable (`svc-myapp`). Bound to the key on first registration |
+| `ODKEY_SERVICE_NAME` | Shown on the iPhone | Free text, 120 characters at most |
+| `ODKEY_SERVICE_KEY` | The app's private key, the real secret | A **P-256** (prime256v1) private key in PEM, then base64 on **one line**. Other curves (secp256k1, P-384, …) are refused |
+| `ODKEY_SUBJECT_SECRET` | Turns each user id into the opaque name the relay sees | Any random string; 32 bytes or more. Optional (falls back to `APP_KEY`), but set it: if it changes, every linked iPhone must be linked again |
+
+Generate them in your own terminal and copy them straight to the environment and to your password
+manager. Never paste the key in a chat, a ticket or the repository.
+
+```bash
+# ODKEY_SERVICE_ID
+echo "svc-$(openssl rand -hex 8)"
+
+# ODKEY_SERVICE_KEY (P-256, PEM, base64 on one line)
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 | base64 | tr -d '\n'
+
+# ODKEY_SUBJECT_SECRET
+openssl rand -hex 32
+```
+
+An existing P-256 PEM file becomes the value with `base64 < key.pem | tr -d '\n'`.
+
+Then, once the app runs with these values: `php artisan odkey:register`.
+
 Packages installed in the app that use odkey (for example `andremellow/laravel-feedback`) share this one
 identity: install once, in the app.
 
