@@ -2,6 +2,7 @@
 
 namespace Odkey\Laravel;
 
+use Illuminate\Contracts\Cache\LockProvider;
 use Illuminate\Contracts\Cache\Repository as Cache;
 use Illuminate\Contracts\Encryption\Encrypter;
 use Illuminate\Database\Eloquent\Collection;
@@ -260,18 +261,40 @@ class Odkey
         return $this->spend($owner, $action, Wire::payloadHash($payload), $policy ?? $this->config['policy']) !== null;
     }
 
-    /** Fetches the iPhone's answer, if any, and records it. Safe to call as often as the UI polls. */
+    /**
+     * Fetches the iPhone's answer, if any, and records it. Safe to call as often as the UI polls.
+     *
+     * The relay hands an answer out once, so refreshes of one approval run one at a time: a second
+     * tab polling meanwhile gets the approval as it is, and never marks it expired after a 404.
+     */
     public function refresh(OdkeyApproval $approval): OdkeyApproval
     {
         if ($approval->status !== OdkeyApproval::PENDING) {
             return $approval;
         }
 
+        $store = $this->cache->getStore();
+        $lock = $store instanceof LockProvider ? $store->lock('odkey:refresh:'.$approval->id, 15) : null;
+        if ($lock !== null && ! $lock->get()) {
+            return $approval;
+        }
+
+        try {
+            $approval->refresh();
+
+            return $approval->status === OdkeyApproval::PENDING ? $this->fetchAnswer($approval) : $approval;
+        } finally {
+            $lock?->release();
+        }
+    }
+
+    private function fetchAnswer(OdkeyApproval $approval): OdkeyApproval
+    {
         $response = $this->relay()->send('GET', '/v1/requests/'.$approval->id.'/response?wait=0');
 
         if ($response->status() === 204) {
             if ($approval->expires_at->lt(now()->subSeconds(30))) {
-                $approval->update(['status' => OdkeyApproval::EXPIRED, 'decided_at' => now()]);
+                $this->settle($approval, ['status' => OdkeyApproval::EXPIRED, 'decided_at' => now()]);
             }
 
             return $approval;
@@ -279,7 +302,7 @@ class Odkey
 
         if ($response->status() !== 200) {
             if (in_array($response->status(), [404, 410], true)) {
-                $approval->update(['status' => OdkeyApproval::EXPIRED, 'decided_at' => now()]);
+                $this->settle($approval, ['status' => OdkeyApproval::EXPIRED, 'decided_at' => now()]);
             }
 
             return $approval;
@@ -300,18 +323,26 @@ class Odkey
         if (! $valid) {
             // Not signed by this person's iPhone for this request: treat as no answer at all.
             report(new RelayError('odkey: an answer for approval '.$approval->id.' did not verify and was ignored.'));
-            $approval->update(['status' => OdkeyApproval::EXPIRED, 'decided_at' => now()]);
+            $this->settle($approval, ['status' => OdkeyApproval::EXPIRED, 'decided_at' => now()]);
 
             return $approval;
         }
 
-        $approval->update([
+        $this->settle($approval, [
             'status' => $decision,
             'decided_at' => now(),
             'approved_until' => $decision === OdkeyApproval::APPROVED ? now()->addSeconds($ttl) : null,
         ]);
 
         return $approval;
+    }
+
+    /** Records a decision only on an approval that is still pending, then reloads it. */
+    private function settle(OdkeyApproval $approval, array $attributes): void
+    {
+        OdkeyApproval::whereKey($approval->id)->where('status', OdkeyApproval::PENDING)
+            ->update($attributes + ['updated_at' => now()]);
+        $approval->refresh();
     }
 
     /** The approval as the UI polls it, only for its owner. */

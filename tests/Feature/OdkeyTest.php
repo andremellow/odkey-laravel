@@ -196,3 +196,22 @@ it('shows another person nothing of an approval', function () {
 
     $this->actingAs($other)->getJson('/odkey/approvals/'.$approval->id)->assertNotFound();
 });
+
+it('keeps an answer when two tabs refresh the same approval', function () {
+    linkPhone($this);
+    $approval = ask($this, 'feedback.template.publish', ['a' => 1]);
+    $otherTab = OdkeyApproval::find($approval->id);
+    $this->relay->decide($approval->id, 'approved', 120);
+
+    // While one refresh holds the answer, another one leaves the approval alone.
+    $lock = cache()->lock('odkey:refresh:'.$approval->id, 15);
+    $lock->get();
+    expect(Odkey::refresh($otherTab)->status)->toBe('pending');
+    $lock->release();
+
+    expect(Odkey::refresh($approval)->status)->toBe('approved');
+
+    // The relay now answers 404; the stale copy reloads instead of marking it expired.
+    expect(Odkey::refresh($otherTab)->status)->toBe('approved')
+        ->and(OdkeyApproval::find($approval->id)->status)->toBe('approved');
+});
