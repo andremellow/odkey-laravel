@@ -1,0 +1,48 @@
+{
+    "name": "odkey/laravel",
+    "description": "Ask the person's iPhone to approve sensitive actions in a Laravel app, through the odkey relay.",
+    "type": "library",
+    "license": "proprietary",
+    "keywords": ["laravel", "odkey", "step-up", "approval", "2fa", "iphone"],
+    "require": {
+        "php": "^8.3",
+        "ext-openssl": "*",
+        "bacon/bacon-qr-code": "^3.0",
+        "illuminate/console": "^12.0|^13.0",
+        "illuminate/database": "^12.0|^13.0",
+        "illuminate/http": "^12.0|^13.0",
+        "illuminate/support": "^12.0|^13.0"
+    },
+    "require-dev": {
+        "laravel/pint": "^1.25",
+        "orchestra/testbench": "^10.0|^11.0",
+        "pestphp/pest": "^3.0|^4.0",
+        "pestphp/pest-plugin-laravel": "^3.0|^4.0"
+    },
+    "autoload": {
+        "psr-4": {
+            "Odkey\\Laravel\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Odkey\\Laravel\\Tests\\": "tests/"
+        }
+    },
+    "extra": {
+        "laravel": {
+            "providers": ["Odkey\\Laravel\\OdkeyServiceProvider"],
+            "aliases": {"Odkey": "Odkey\\Laravel\\Facades\\Odkey"}
+        }
+    },
+    "scripts": {
+        "lint": "pint",
+        "test": "pest"
+    },
+    "config": {
+        "sort-packages": true,
+        "allow-plugins": {"pestphp/pest-plugin": true}
+    },
+    "minimum-stability": "stable",
+    "prefer-stable": true
+}
