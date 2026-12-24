@@ -8,7 +8,6 @@ use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Client\Factory;
 use Illuminate\Support\Carbon;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Odkey\Laravel\Crypto\ServiceKey;
 use Odkey\Laravel\Crypto\Signature;
@@ -383,7 +382,7 @@ class Odkey
                 throw RelayError::from($response);
             }
 
-            return DB::transaction(fn () => OdkeyApproval::create([
+            return OdkeyApproval::create([
                 'id' => $id,
                 'owner_type' => $owner->getMorphClass(),
                 'owner_id' => $owner->getKey(),
@@ -395,7 +394,7 @@ class Odkey
                 'ttl_requested' => $ttl,
                 'status' => OdkeyApproval::PENDING,
                 'expires_at' => Carbon::parse($response->json('expires_at') ?? $expiresAt),
-            ])->setRelation('device', $device));
+            ])->setRelation('device', $device);
         }
 
         throw new NoDeviceLinked;
