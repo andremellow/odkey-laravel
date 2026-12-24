@@ -303,6 +303,9 @@ class Odkey
         if ($response->status() !== 200) {
             if (in_array($response->status(), [404, 410], true)) {
                 $this->settle($approval, ['status' => OdkeyApproval::EXPIRED, 'decided_at' => now()]);
+            } else {
+                // Still pending: the next refresh asks again. Reported, so an outage is seen.
+                report(RelayError::from($response));
             }
 
             return $approval;

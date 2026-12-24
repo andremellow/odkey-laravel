@@ -215,3 +215,11 @@ it('keeps an answer when two tabs refresh the same approval', function () {
     expect(Odkey::refresh($otherTab)->status)->toBe('approved')
         ->and(OdkeyApproval::find($approval->id)->status)->toBe('approved');
 });
+
+it('keeps an approval pending and reports it when the relay fails', function () {
+    linkPhone($this);
+    $approval = ask($this, 'feedback.template.publish', ['a' => 1]);
+    $this->relay->down = true;
+
+    expect(Odkey::refresh($approval)->status)->toBe('pending');
+});

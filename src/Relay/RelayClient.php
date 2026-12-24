@@ -12,7 +12,7 @@ use Odkey\Laravel\Support\Wire;
  */
 class RelayClient
 {
-    public const CLIENT = 'laravel/0.1';
+    public const CLIENT = 'laravel/0.1.1';
 
     public function __construct(
         private readonly Factory $http,
