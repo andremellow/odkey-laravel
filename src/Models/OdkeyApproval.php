@@ -14,6 +14,7 @@ use Illuminate\Support\Carbon;
  * @property string $id
  * @property string $action
  * @property string $payload_hash
+ * @property string|null $sealed_hash
  * @property string $summary
  * @property string $policy
  * @property int $ttl_requested
@@ -34,6 +35,9 @@ class OdkeyApproval extends Model
     public const EXPIRED = 'expired';
 
     public const CONSUMED = 'consumed';
+
+    /** Never stored: what authorize() returns for a person who no longer needs a phone. */
+    public const NOT_REQUIRED = 'not_required';
 
     public const ONCE = 'once';
 

@@ -2,12 +2,16 @@
 
 namespace Odkey\Laravel;
 
+use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Http\Client\Factory;
 use Illuminate\Routing\Router;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\ServiceProvider;
 use Odkey\Laravel\Console\InstallCommand;
+use Odkey\Laravel\Console\PersonCommand;
 use Odkey\Laravel\Console\RegisterCommand;
+use Odkey\Laravel\Console\RegisterLinkedCommand;
+use Odkey\Laravel\Console\SyncCommand;
 use Odkey\Laravel\Http\Middleware\RequireApproval;
 
 class OdkeyServiceProvider extends ServiceProvider
@@ -39,7 +43,11 @@ class OdkeyServiceProvider extends ServiceProvider
         }
 
         if ($this->app->runningInConsole()) {
-            $this->commands([InstallCommand::class, RegisterCommand::class]);
+            $this->commands([InstallCommand::class, RegisterCommand::class, PersonCommand::class, RegisterLinkedCommand::class, SyncCommand::class]);
+            // Only an app installed with a code runs it. A failure here must not stop the app's other tasks.
+            $this->callAfterResolving(Schedule::class, fn (Schedule $schedule) => $schedule->command('odkey:sync')
+                ->everyMinute()->withoutOverlapping(10)->onOneServer()
+                ->when(fn () => rescue(fn () => $this->app->make(Odkey::class)->isConnected(), false)));
             $this->publishes([__DIR__.'/../config/odkey.php' => config_path('odkey.php')], 'odkey-config');
             $this->publishes([__DIR__.'/../database/migrations' => database_path('migrations')], 'odkey-migrations');
         }

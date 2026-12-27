@@ -9,6 +9,34 @@ relay in the middle only routes messages: it can't approve anything.
 
 ## Install
 
+> **Installing with a code is not open yet.** The ODKey Control Center doesn't give codes for now, so use
+> [Without the ODKey Control Center](#without-the-odkey-control-center). What this page says about codes and
+> about managing people is for when it opens.
+
+With a service created in the ODKey Control Center, which counts seats and lets you manage people from your own
+system:
+
+```bash
+composer require odkey/laravel
+php artisan migrate
+php artisan odkey:install <code>
+```
+
+The code works once and for an hour. The key is made
+on your server and kept in the database, encrypted with `APP_KEY`: nobody sees it, and there is nothing
+to copy to the environment. Then see [Manage people](#manage-people).
+
+- Run the command once per environment, on one server. Restart queue workers and Octane afterwards.
+- The app's scheduler must be running (`php artisan schedule:run` every minute). It runs `odkey:sync`,
+  which delivers what the Control Center or the relay didn't get the first time.
+- To rotate `APP_KEY`, put the old one in `APP_PREVIOUS_KEYS`. Without it the identity can't be read, and
+  protected actions stop.
+- The name people see on the phone comes from the Control Center. `php artisan odkey:register` on deploy fetches it.
+
+### Without the ODKey Control Center
+
+The way that works today, and the one of every app installed so far:
+
 ```bash
 composer require odkey/laravel
 php artisan migrate
@@ -75,7 +103,73 @@ middleware, like the rest of that page):
 
 It shows a QR the odkey app scans (Settings › Link an app), waits for the link and shows the check code
 both screens must match. The first iPhone is linked on trust, so show this right after a fresh sign-in.
-Linking another iPhone, or removing one, is itself approved by an iPhone already linked.
+Linking another iPhone, or removing one, is itself approved by an iPhone already linked. Removing one here
+ends every approval it gave, at once. If the person removes your app inside odkey on the iPhone instead, your app only
+finds out the next time it asks that iPhone, so a `window` approval can last until its time ends.
+
+## Manage people
+
+For an app installed with a code. Your administrators do this from your own system, for example with a
+button on the user's page. Checking who is an administrator is up to your app.
+
+```php
+use Odkey\Laravel\Exceptions\NoSeatAvailable;
+use Odkey\Laravel\Facades\Odkey;
+
+try {
+    $person = Odkey::registerPerson($user);   // takes a seat; now this person can scan the QR
+} catch (NoSeatAvailable $e) {
+    // $e->used of $e->limit seats are taken. Nothing changed for this person.
+}
+
+Odkey::cancelPerson($user);                   // blocked at once, phones forgotten, seat given back
+Odkey::replacePhone($user, by: $admin);       // lost phone: cut it, keep the seat, scan a new QR
+Odkey::stopRequiring($user, by: $admin);      // this person no longer needs a phone; seat given back
+
+Odkey::person($user)?->state;                 // new, registered, cancelled or released
+Odkey::service()['seats'];                    // ['limit' => 10, 'used' => 4]
+```
+
+- **Registering** with the Control Center down returns the person with `pending` true and finishes by itself. With
+  no seat free it throws, and isn't tried again until someone calls it again. Someone who links no phone
+  in 7 days loses the seat; register them again.
+- **Cancelling** never waits for the Control Center. Protected actions of a cancelled person are refused with
+  `AccessBlocked`, also while the Control Center or the relay is down. It does **not** lift the protection.
+- **`stopRequiring`** does, and it is the only thing that does: nothing the Control Center or the relay answers
+  lets anyone act without a phone. `authorize` then returns at once, with an approval whose status is
+  `not_required`.
+- **`stopRequiring` and `replacePhone`** need `$by` to approve on their own phone. They throw
+  `ApprovalRequired` like `authorize` does: wait, then call them again.
+- **Before deleting a user**, call `cancelPerson`. Otherwise the seat stays taken.
+
+`GET /odkey/person` says whether the signed-in person can link: `{"ready": true}`, or `ready` false and a
+`reason`. The devices screen uses it to wait for the registration.
+
+`AccessBlocked` answers `403 {"error": "odkey_access_blocked", "reason": …}`, and asking again doesn't
+help: `cancelled`, `not_registered`, `pending`, `service_suspended` or `person_not_allowed`.
+`NoSeatAvailable` answers `409 {"error": "odkey_no_seat"}` with the seats.
+
+From the server, for the first administrator or when no administrator has a phone left:
+
+```bash
+php artisan odkey:person register 1
+php artisan odkey:person new-phone 1
+php artisan odkey:person cancel 1
+```
+
+### Move an app that already uses odkey
+
+Nobody has to scan again. On the Control Center, make a code for the id the app already has, and keep
+`ODKEY_SERVICE_ID`, `ODKEY_SERVICE_KEY` and `ODKEY_SUBJECT_SECRET` as they are. If `ODKEY_SUBJECT_SECRET`
+isn't set, leave it unset.
+
+```bash
+php artisan odkey:install <code>
+php artisan odkey:register-linked
+```
+
+The second command registers everyone who already has a phone, so have enough seats first. It can be run
+again, and approvals work in between.
 
 ## Ask for approval
 
@@ -130,10 +224,21 @@ request comes from. `odkey.device.*` is used by this package.
 
 ## What is stored
 
+- `odkey_identities`: this app's key and subject secret, encrypted, when it was installed with a code.
+- `odkey_people`: who was registered, cancelled or released, and the last order sent to the Control Center.
 - `odkey_devices`: each person's linked iPhones (public key, name, check code).
 - `odkey_approvals`: each approval asked, its state (`pending`, `approved`, `denied`, `expired`,
   `consumed`) and until when it can be used.
 
-The relay sees the app's id, an opaque id per person (an HMAC of the user id), the action, the
-summary and the account label while a request is in transit. See the protocol: `odkey/docs/protocol.md`,
-section "Services".
+The relay sees the app's id, an opaque id per person (an HMAC of the user id), the policy and the time
+asked. The action, its data's hash and the summary can also travel encrypted for the person's iPhone, so the
+relay can't read them. That needs an odkey app and a relay that support it, and **the relay in service doesn't
+yet**: for now it sees those three while a request is in transit. The account label is never sent in the clear.
+It starts by itself when both support it. `ODKEY_REQUIRE_ENCRYPTION=true` refuses to ask when it can't
+encrypt, which today means every request.
+
+## Updating from 0.1
+
+Run `php artisan migrate` **in the same deploy** as the update. Until it runs, asking for an approval fails:
+nothing passes, but nobody can approve either. Nobody has to link their iPhone again, and nothing changes in how
+the app is installed. An app on `^0.1` doesn't get this version by itself: ask for `^0.2`.

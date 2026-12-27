@@ -25,7 +25,8 @@ final class Signature
         return openssl_verify($message, $signature, $pem, OPENSSL_ALGO_SHA256) === 1;
     }
 
-    private static function pem(?string $base64Der): ?string
+    /** The key as PEM, or null when it isn't a P-256 public key. */
+    public static function pem(?string $base64Der): ?string
     {
         $der = is_string($base64Der) ? base64_decode($base64Der, true) : false;
         if ($der === false || strlen($der) !== 91 || ! str_starts_with(bin2hex($der), self::P256_SPKI_PREFIX)) {

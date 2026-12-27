@@ -3,6 +3,7 @@
 use Illuminate\Foundation\Http\Middleware\VerifyCsrfToken;
 use Illuminate\Support\Facades\Exceptions;
 use Illuminate\Support\Facades\Route;
+use Illuminate\Support\Sleep;
 use Odkey\Laravel\Exceptions\ApprovalDenied;
 use Odkey\Laravel\Exceptions\ApprovalRequired;
 use Odkey\Laravel\Exceptions\NoDeviceLinked;
@@ -70,13 +71,92 @@ it('refuses a link whose key the relay swapped', function () {
     expect(Odkey::hasDevice($this->user))->toBeFalse();
 });
 
+it('seals what it asks, so only the iPhone reads it', function () {
+    linkPhone($this);
+    ask($this, 'order.refund', ['id' => 1]);
+
+    $envelope = $this->relay->latestRequest();
+    expect(array_keys($envelope['body']))->toEqualCanonicalizing(['subject', 'policy', 'ttl_requested', 'action_format', 'sealed_details'])
+        ->and(json_encode($envelope))->not->toContain('ana@example.invalid')->not->toContain('order.refund')->not->toContain('Do it');
+
+    expect($this->relay->open($envelope))->action->toBe('order.refund')->summary->toBe('Do it')->account->toBe('ana@example.invalid')
+        ->payload_hash->toBe(Wire::payloadHash(['id' => 1]))->size->toBe(1024);
+});
+
+it('asks an older iPhone app in the clear, without the account, until it opens sealed requests', function () {
+    $this->relay->opensSealed = false;
+    linkPhone($this);
+    ask($this, 'order.refund', ['id' => 1]);
+
+    expect($this->relay->latestRequest()['body'])->action->toBe('order.refund')->not->toHaveKey('account')->not->toHaveKey('sealed_details')
+        ->and(json_encode($this->relay->latestRequest()))->not->toContain('ana@example.invalid');
+
+    // The person updated odkey: no new link needed.
+    $this->relay->opensSealed = true;
+    ask($this, 'order.refund', ['id' => 2]);
+    expect($this->relay->open($this->relay->latestRequest()))->payload_hash->toBe(Wire::payloadHash(['id' => 2]));
+
+    // From then on the relay can't bring it back to the clear by hiding the key.
+    $this->relay->opensSealed = false;
+    ask($this, 'order.refund', ['id' => 3]);
+    expect($this->relay->latestRequest()['body'])->toHaveKey('sealed_details');
+});
+
+it('refuses an answer the person gave to another app', function (array $given) {
+    linkPhone($this);
+    $approval = ask($this, 'order.refund', ['id' => 1]);
+    $this->relay->decide($approval->id, 'approved', ...$given);
+
+    expect(Odkey::refresh($approval)->status)->toBe('expired')
+        ->and(Odkey::granted($this->user, 'order.refund', ['id' => 1]))->toBeFalse();
+})->with([
+    'naming that app' => [['answeredTo' => 'svc-other']],
+    'in the older text, which names no app' => [['oldAnswer' => true]],
+]);
+
+it('accepts the older answer from an older iPhone app', function () {
+    $this->relay->opensSealed = false;
+    linkPhone($this);
+    $approval = ask($this, 'order.refund', ['id' => 1]);
+    $this->relay->decide($approval->id, 'approved');
+
+    expect(Odkey::refresh($approval)->status)->toBe('approved');
+});
+
+it('signs and checks the same answer text as the iPhone', function () {
+    expect(Wire::actionAnswer('01J', 'svc-x', 'd', 'approved', 60))->toBe("odkey-action-answer-v1\n01J\nsvc-x\nd\napproved\n60")
+        ->and(Wire::actionAnswer('01J', 'svc-x', 'd', 'denied', null))->toBe("odkey-action-answer-v1\n01J\nsvc-x\nd\ndenied\n");
+});
+
+it('sends nothing in the clear when encryption is required', function () {
+    config(['odkey.require_encryption' => true]);
+    app()->forgetInstance(\Odkey\Laravel\Odkey::class);
+    Odkey::clearResolvedInstances();
+    $this->relay->opensSealed = false;
+    linkPhone($this);
+
+    expect(fn () => Odkey::authorize($this->user, 'order.refund', ['id' => 1], 'Do it'))->toThrow(RelayError::class);
+    expect($this->relay->requests)->toBeEmpty();
+});
+
+it('refuses a box key the relay swapped', function () {
+    $this->relay->opensSealed = false;
+    linkPhone($this);
+    $this->relay->opensSealed = true;
+    $this->relay->swappedBox = FakeRelay::spki(openssl_pkey_new(['ec' => ['curve_name' => 'prime256v1']]));
+
+    expect(fn () => Odkey::authorize($this->user, 'order.refund', ['id' => 1], 'Do it'))->toThrow(RelayError::class);
+    expect($this->relay->requests)->toBeEmpty();
+});
+
 it('asks the iPhone once, then spends the approval exactly once', function () {
     linkPhone($this);
     $data = ['template' => 7, 'body' => 'Olá'];
 
     $approval = ask($this, 'feedback.template.publish', $data);
     $envelope = $this->relay->latestRequest();
-    expect($envelope['body'])->action->toBe('feedback.template.publish')->policy->toBe('once')
+    expect($envelope['body']['policy'])->toBe('once')
+        ->and($this->relay->open($envelope))->action->toBe('feedback.template.publish')
         ->payload_hash->toBe(Wire::payloadHash(['body' => 'Olá', 'template' => 7]));
 
     // Still waiting: the same request, not a new one.
@@ -145,6 +225,60 @@ it('needs a linked iPhone, and forgets one removed on the iPhone', function () {
 
     expect(fn () => Odkey::authorize($this->user, 'x.y', [], 'x'))->toThrow(NoDeviceLinked::class)
         ->and($device->fresh()->revoked_at)->not->toBeNull();
+});
+
+it('ends what an iPhone approved when it is removed, and keeps what another one approved', function () {
+    $removed = linkPhone($this);
+    $window = ask($this, 'billing.admin', [], 'window', 3600);
+    $this->relay->decide($window->id, 'approved');
+    $once = ask($this, 'projects.delete', ['id' => 1]);
+    $this->relay->decide($once->id, 'approved');
+    Odkey::refresh($window);
+    Odkey::refresh($once);
+    $waiting = ask($this, 'order.refund', ['id' => 1]);
+
+    expect(fn () => Odkey::startLink($this->user))->toThrow(ApprovalRequired::class);
+    $this->relay->decide($this->relay->latestRequest()['id'], 'approved');
+    $this->relay->iphoneId = 'iphone-second';
+    $this->travel(1)->seconds();
+    linkPhone($this);
+    $kept = ask($this, 'reports.admin', [], 'window', 3600);
+    $this->relay->decide($kept->id, 'approved');
+    Odkey::refresh($kept);
+
+    expect(fn () => Odkey::unlink($this->user, $removed))->toThrow(ApprovalRequired::class);
+    $this->relay->decide($this->relay->latestRequest()['id'], 'approved');
+    expect(Odkey::granted($this->user, 'billing.admin', [], 'window'))->toBeTrue();
+    Odkey::unlink($this->user, $removed);
+
+    // An answer that was already on its way counts for nothing.
+    $this->relay->decide($waiting->id, 'approved');
+    expect(Odkey::granted($this->user, 'billing.admin', [], 'window'))->toBeFalse()
+        ->and(Odkey::granted($this->user, 'projects.delete', ['id' => 1]))->toBeFalse()
+        ->and(Odkey::refresh($waiting->fresh())->status)->toBe('expired')
+        ->and($window->fresh()->isUsable())->toBeFalse()
+        ->and(Odkey::granted($this->user, 'reports.admin', [], 'window'))->toBeTrue();
+});
+
+it('does not use an approval from an iPhone removed before the update', function () {
+    $device = linkPhone($this);
+    $approval = ask($this, 'billing.admin', [], 'window', 3600);
+    $this->relay->decide($approval->id, 'approved');
+    Odkey::refresh($approval);
+    $device->update(['revoked_at' => now()]);
+
+    expect(Odkey::granted($this->user, 'billing.admin', [], 'window'))->toBeFalse();
+});
+
+it('ends the approvals of an iPhone it finds was removed on the iPhone', function () {
+    $device = linkPhone($this);
+    $approval = ask($this, 'billing.admin', [], 'window', 3600);
+    $this->relay->decide($approval->id, 'approved');
+    Odkey::refresh($approval);
+    $this->relay->unlinkOnPhone($device->link_id);
+
+    expect(fn () => Odkey::authorize($this->user, 'x.y', [], 'x'))->toThrow(NoDeviceLinked::class)
+        ->and($approval->fresh()->status)->toBe('expired');
 });
 
 it('asks the linked iPhone before linking another one, and before removing one', function () {
@@ -226,4 +360,85 @@ it('keeps an approval pending and reports it when the relay fails', function () 
     expect(Odkey::refresh($approval)->status)->toBe('pending')
         ->and(OdkeyApproval::find($approval->id)->status)->toBe('pending');
     Exceptions::assertReported(RelayError::class);
+});
+
+it('stays pending while the relay is off, or something else answers for it', function (string $instead) {
+    linkPhone($this);
+    $approval = ask($this, 'order.refund', ['id' => 1]);
+    $this->relay->decide($approval->id, 'approved', 120);
+    Exceptions::fake();
+    $this->relay->instead = $instead;
+
+    expect(Odkey::refresh($approval)->status)->toBe('pending')
+        ->and(ask($this, 'order.refund', ['id' => 1])->id)->toBe($approval->id);
+    Exceptions::assertReported(RelayError::class);
+
+    // Back: the answer was waiting there.
+    $this->relay->instead = null;
+    expect(Odkey::authorize($this->user, 'order.refund', ['id' => 1], 'Do it')->id)->toBe($approval->id);
+})->with(['nothing', 'page']);
+
+it('says the relay did not answer, with its own exception', function () {
+    linkPhone($this);
+    $this->relay->instead = 'nothing';
+    expect(fn () => Odkey::authorize($this->user, 'order.refund', ['id' => 1], 'Do it'))->toThrow(RelayError::class, 'did not answer');
+});
+
+it('keeps the link code when something else answers for the relay', function (string $instead) {
+    $session = Odkey::startLink($this->user);
+    $this->relay->scan($session->url);
+    $this->relay->instead = $instead;
+    expect(fn () => Odkey::completeLink($this->user, $session->code))->toThrow(RelayError::class);
+
+    $this->relay->instead = null;
+    expect(Odkey::completeLink($this->user, $session->code))->toBeInstanceOf(OdkeyDevice::class);
+})->with(['nothing', 'page']);
+
+it('asks the iPhone once when the same button is pressed twice at once', function () {
+    linkPhone($this);
+    $first = ask($this, 'order.refund', ['id' => 1]);
+    $sent = count($this->relay->requests);
+    // The first press is still asking: its approval isn't stored yet.
+    $row = $first->getAttributes();
+    $first->delete();
+    $lock = cache()->lock(app(\Odkey\Laravel\Odkey::class)->askLockKey($this->user, 'order.refund', Wire::payloadHash(['id' => 1]), 'once'), 40);
+    $lock->get();
+    Sleep::fake();
+    Sleep::whenFakingSleep(function () use ($row, $lock) {
+        OdkeyApproval::query()->insertOrIgnore($row);
+        $lock->release();
+    });
+
+    expect(ask($this, 'order.refund', ['id' => 1])->id)->toBe($first->id)
+        ->and($this->relay->requests)->toHaveCount($sent);
+});
+
+it('takes the approval of any of the requests waiting for the same action', function () {
+    linkPhone($this);
+    $first = ask($this, 'order.refund', ['id' => 1]);
+    OdkeyApproval::whereKey($first->id)->update(['status' => 'consumed']);
+    $second = ask($this, 'order.refund', ['id' => 1]);
+    OdkeyApproval::whereKey($first->id)->update(['status' => 'pending', 'created_at' => now()->subSeconds(5)]);
+    $this->relay->decide($first->id, 'approved', 120);
+
+    expect(Odkey::authorize($this->user, 'order.refund', ['id' => 1], 'Do it')->id)->toBe($first->id)
+        ->and(OdkeyApproval::find($second->id)->status)->toBe('pending');
+});
+
+it('shows the QR at the first try to whoever removed the account on their only iPhone', function () {
+    $device = linkPhone($this);
+    $this->relay->unlinkOnPhone($device->link_id);
+
+    $session = Odkey::startLink($this->user);
+    $this->relay->scan($session->url);
+    expect(Odkey::completeLink($this->user, $session->code))->toBeInstanceOf(OdkeyDevice::class);
+});
+
+it('asks again when the request it would wait for has expired', function () {
+    linkPhone($this);
+    $old = ask($this, 'order.refund', ['id' => 1]);
+    $this->travelTo($old->expires_at->addSecond());
+
+    // The relay may still have an answer for a moment, but the iPhone no longer shows it.
+    expect(ask($this, 'order.refund', ['id' => 1])->id)->not->toBe($old->id);
 });

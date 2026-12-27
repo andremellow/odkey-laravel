@@ -5,6 +5,7 @@ namespace Odkey\Laravel\Http\Controllers;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Controller;
+use Odkey\Laravel\Exceptions\AccessBlocked;
 use Odkey\Laravel\Exceptions\ApprovalDenied;
 use Odkey\Laravel\Models\OdkeyDevice;
 use Odkey\Laravel\Odkey;
@@ -20,6 +21,18 @@ class OdkeyController extends Controller
         return response()->json(['devices' => $odkey->devices($request->user())->map(fn (OdkeyDevice $d) => [
             'id' => $d->id, 'name' => $d->name, 'short_code' => $d->short_code, 'linked_at' => $d->linked_at->toIso8601ZuluString(),
         ])]);
+    }
+
+    /** Can the signed-in person link a phone now? `pending` means asking again in a few seconds. */
+    public function person(Request $request, Odkey $odkey): JsonResponse
+    {
+        try {
+            $odkey->ensureCanLink($request->user());
+        } catch (AccessBlocked $e) {
+            return response()->json(['ready' => false, 'reason' => $e->reason, 'message' => __($e->getMessage())]);
+        }
+
+        return response()->json(['ready' => true]);
     }
 
     public function startLink(Request $request, Odkey $odkey): JsonResponse

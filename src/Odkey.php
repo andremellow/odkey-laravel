@@ -3,15 +3,21 @@
 namespace Odkey\Laravel;
 
 use Illuminate\Contracts\Cache\LockProvider;
+use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Contracts\Cache\Repository as Cache;
 use Illuminate\Contracts\Encryption\Encrypter;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Client\Factory;
+use Illuminate\Http\Client\Response;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
+use Odkey\Laravel\Concerns\ManagesPeople;
+use Odkey\Laravel\Crypto\Seal;
 use Odkey\Laravel\Crypto\ServiceKey;
 use Odkey\Laravel\Crypto\Signature;
+use Odkey\Laravel\Exceptions\AccessBlocked;
 use Odkey\Laravel\Exceptions\ApprovalDenied;
 use Odkey\Laravel\Exceptions\ApprovalRequired;
 use Odkey\Laravel\Exceptions\NoDeviceLinked;
@@ -19,6 +25,7 @@ use Odkey\Laravel\Exceptions\OdkeyNotConfigured;
 use Odkey\Laravel\Exceptions\RelayError;
 use Odkey\Laravel\Models\OdkeyApproval;
 use Odkey\Laravel\Models\OdkeyDevice;
+use Odkey\Laravel\Models\OdkeyPerson;
 use Odkey\Laravel\Relay\RelayClient;
 use Odkey\Laravel\Support\Wire;
 
@@ -28,10 +35,12 @@ use Odkey\Laravel\Support\Wire;
  *     Odkey::authorize($user, 'feedback.template.publish', $data, 'Publish "Welcome"');
  *
  * returns when the iPhone approved (a `once` approval is spent right there), and otherwise throws
- * ApprovalRequired (wait, then call it again), ApprovalDenied or NoDeviceLinked.
+ * ApprovalRequired (wait, then call it again), ApprovalDenied, NoDeviceLinked or AccessBlocked.
  */
 class Odkey
 {
+    use ManagesPeople;
+
     public const ACTION_LINK = 'odkey.device.link';
 
     public const ACTION_UNLINK = 'odkey.device.unlink';
@@ -52,7 +61,7 @@ class Odkey
 
     public function serviceId(): string
     {
-        $id = $this->config['service']['id'] ?? null;
+        $id = $this->identity()->service_id ?? $this->config['service']['id'] ?? null;
         if (! is_string($id) || ! str_starts_with($id, 'svc-')) {
             throw new OdkeyNotConfigured('ODKEY_SERVICE_ID is missing. Run php artisan odkey:install.');
         }
@@ -62,7 +71,15 @@ class Odkey
 
     public function key(): ServiceKey
     {
-        return $this->key ??= ServiceKey::fromEnv($this->config['service']['key'] ?? null);
+        return $this->key ??= ($identity = $this->identity()) === null
+            ? ServiceKey::fromEnv($this->config['service']['key'] ?? null)
+            : $this->identityKey($identity);
+    }
+
+    /** The name the phone shows. The ODKey Control Center decides it for an app installed from there. */
+    public function serviceName(): string
+    {
+        return $this->identity()->name ?? $this->config['service']['name'];
     }
 
     public function relay(): RelayClient
@@ -75,7 +92,7 @@ class Odkey
     {
         $response = $this->relay()->send('POST', '/v1/services', ['service' => [
             'id' => $this->serviceId(),
-            'name' => $this->config['service']['name'],
+            'name' => $this->serviceName(),
             'identity_public_key' => $this->key()->publicKey(),
         ]]);
 
@@ -85,9 +102,18 @@ class Odkey
     /** The opaque id the relay knows this person by. */
     public function subject(Model $owner): string
     {
-        $secret = $this->config['subject_secret'] ?: config('app.key');
+        return $this->subjectOf($owner->getMorphClass(), $owner->getKey());
+    }
 
-        return substr(hash_hmac('sha256', $owner->getMorphClass().':'.$owner->getKey(), (string) $secret), 0, 32);
+    private function subjectOf(string $ownerType, int|string $ownerId): string
+    {
+        $secret = $this->config['subject_secret'] ?: null;
+        if ($secret === null && ($identity = $this->identity()) !== null) {
+            $secret = $this->identitySecret($identity, 'subject_secret');
+        }
+        $secret ??= config('app.key');
+
+        return substr(hash_hmac('sha256', $ownerType.':'.$ownerId, (string) $secret), 0, 32);
     }
 
     // Linking
@@ -107,13 +133,21 @@ class Odkey
     /**
      * A QR for this person to link an iPhone. With an iPhone already linked, that iPhone approves first.
      *
-     * @throws ApprovalRequired|ApprovalDenied
+     * @throws ApprovalRequired|ApprovalDenied|AccessBlocked
      */
     public function startLink(Model $owner): LinkSession
     {
+        $this->ensureCanLink($owner);
         if (($this->config['require_approval_to_add_device'] ?? true) && $this->hasDevice($owner)) {
-            $this->authorize($owner, self::ACTION_LINK, ['subject' => $this->subject($owner)],
-                'Link another iPhone to this account', OdkeyApproval::WINDOW, 600);
+            try {
+                $this->approve($owner, self::ACTION_LINK, ['subject' => $this->subject($owner)],
+                    'Link another iPhone to this account', OdkeyApproval::WINDOW, 600);
+            } catch (NoDeviceLinked $e) {
+                // The account was removed on every iPhone it had, and this app just found out: this is a first one again.
+                if ($this->hasDevice($owner)) {
+                    throw $e;
+                }
+            }
         }
 
         $code = Wire::base64Url(random_bytes(18));
@@ -132,7 +166,7 @@ class Odkey
             'account' => method_exists($owner, 'odkeyAccountLabel') ? $owner->odkeyAccountLabel() : null,
             'service' => [
                 'id' => $this->serviceId(),
-                'name' => $this->config['service']['name'],
+                'name' => $this->serviceName(),
                 'identity_public_key' => $this->key()->publicKey(),
                 'link_signature' => $this->key()->sign(Wire::linkTicket($this->serviceId(), $subject, $code, $expires)),
             ],
@@ -143,6 +177,7 @@ class Odkey
             'owner_id' => $owner->getKey(),
             'secret' => base64_encode($secret),
             'subject' => $subject,
+            'epoch' => $this->isConnected() ? $this->person($owner)?->link_epoch : null,
         ]), $expiresAt->copy()->addMinute());
 
         return new LinkSession($code, 'odkey://service?d='.Wire::base64Url(json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)), $expiresAt);
@@ -165,10 +200,14 @@ class Odkey
             return null;
         }
         if (! $response->successful()) {
-            throw RelayError::from($response);
+            throw $this->relayFailure($response);
         }
 
         $link = $response->json();
+        // A page of a proxy or of a network that wants a sign-in. The code stays, and the next poll asks again.
+        if (! is_array($link) || ! is_string($link['id'] ?? null)) {
+            throw new RelayError('Something that is not the odkey relay answered for it.');
+        }
         $expected = Wire::linkConfirmation(base64_decode($pending['secret']), $this->serviceId(), $pending['subject'],
             (string) ($link['iphone_id'] ?? ''), (string) ($link['identity_public_key'] ?? ''));
 
@@ -183,16 +222,43 @@ class Odkey
 
         $this->cache->forget($this->linkCacheKey($code));
 
-        return OdkeyDevice::updateOrCreate(['link_id' => $link['id']], [
+        $attributes = [
             'owner_type' => $owner->getMorphClass(),
             'owner_id' => $owner->getKey(),
             'iphone_id' => $link['iphone_id'],
             'name' => $link['iphone_name'] ?? null,
             'public_key' => $link['identity_public_key'],
+            'box_public_key' => $this->verifiedBox($link, $link['iphone_id'], $link['identity_public_key']),
             'short_code' => Wire::shortCode($this->key()->publicKey(), $link['identity_public_key']),
             'linked_at' => now(),
             'revoked_at' => null,
-        ]);
+        ];
+        if (! $this->isConnected()) {
+            return OdkeyDevice::updateOrCreate(['link_id' => $link['id']], $attributes);
+        }
+
+        return $this->linkRegistered($owner, $link['id'], $attributes, $pending['epoch'] ?? null);
+    }
+
+    /** Stores the phone only if the person wasn't cancelled, nor their phones cut, since the QR was shown. */
+    private function linkRegistered(Model $owner, string $linkId, array $attributes, ?int $epoch): ?OdkeyDevice
+    {
+        $device = DB::connection((new OdkeyPerson)->getConnectionName())->transaction(function () use ($owner, $linkId, $attributes, $epoch) {
+            $person = OdkeyPerson::whereKey($this->person($owner)?->id)->lockForUpdate()->first();
+            if ($person === null || ! $person->isRegistered() || $person->link_epoch !== $epoch) {
+                return null;
+            }
+            $person->update(['link_by' => null]);
+
+            return OdkeyDevice::updateOrCreate(['link_id' => $linkId], $attributes);
+        });
+        if ($device === null) {
+            $this->relay()->send('DELETE', '/v1/service-links/'.rawurlencode($linkId));
+
+            throw new AccessBlocked(AccessBlocked::NOT_REGISTERED);
+        }
+
+        return $device;
     }
 
     /**
@@ -207,14 +273,23 @@ class Odkey
             throw new NoDeviceLinked;
         }
 
-        $this->authorize($owner, self::ACTION_UNLINK, ['link_id' => $device->link_id],
+        $this->approve($owner, self::ACTION_UNLINK, ['link_id' => $device->link_id],
             'Remove '.($device->name ?: 'this iPhone').' from this account', OdkeyApproval::ONCE, 300);
 
         $response = $this->relay()->send('DELETE', '/v1/service-links/'.rawurlencode($device->link_id));
         if (! $response->successful() && $response->status() !== 404) {
             throw RelayError::from($response);
         }
+        $this->revoke($device);
+    }
+
+    /** Forgets an iPhone and ends every approval it gave or still had waiting. */
+    private function revoke(OdkeyDevice $device): void
+    {
         $device->forceFill(['revoked_at' => now()])->save();
+        OdkeyApproval::where('device_id', $device->id)
+            ->whereIn('status', [OdkeyApproval::PENDING, OdkeyApproval::APPROVED])
+            ->update(['status' => OdkeyApproval::EXPIRED, 'updated_at' => now()]);
     }
 
     // Approvals
@@ -222,11 +297,28 @@ class Odkey
     /**
      * Returns the approval once the iPhone approved this action (with this data, for `once`).
      *
+     * For someone an administrator released with stopRequiring() it returns at once, with one that was
+     * never stored (`not_required`).
+     *
      * @throws ApprovalRequired the request is waiting on the iPhone: show it and call again
      * @throws ApprovalDenied denied on the iPhone, or expired
      * @throws NoDeviceLinked
+     * @throws AccessBlocked cancelled, or refused by the relay: asking again doesn't help
      */
     public function authorize(Model $owner, string $action, mixed $payload, string $summary, ?string $policy = null, ?int $ttl = null): OdkeyApproval
+    {
+        if ($this->isReleased($owner)) {
+            return new OdkeyApproval([
+                'owner_type' => $owner->getMorphClass(), 'owner_id' => $owner->getKey(), 'action' => $action, 'summary' => $summary,
+                'policy' => $policy ?? $this->config['policy'], 'status' => OdkeyApproval::NOT_REQUIRED, 'expires_at' => now(),
+            ]);
+        }
+
+        return $this->approve($owner, $action, $payload, $summary, $policy, $ttl);
+    }
+
+    /** authorize() for everyone: nobody passes without a phone. */
+    private function approve(Model $owner, string $action, mixed $payload, string $summary, ?string $policy = null, ?int $ttl = null): OdkeyApproval
     {
         $policy ??= $this->config['policy'];
         $ttl = max(1, min(86_400, $ttl ?? (int) $this->config['ttl']));
@@ -236,28 +328,78 @@ class Odkey
             return $granted;
         }
 
-        $pending = $this->approvals($owner, $action)->where('payload_hash', $hash)->where('policy', $policy)
-            ->where('status', OdkeyApproval::PENDING)->latest()->first();
-
-        if ($pending !== null) {
+        // More than one only when presses crossed; the iPhone shows them all, and any of them counts.
+        $waiting = $denied = null;
+        foreach ($this->waiting($owner, $action, $hash, $policy)->get() as $pending) {
             $this->refresh($pending);
             if ($pending->isUsable()) {
                 return $this->spend($owner, $action, $hash, $policy) ?? throw new ApprovalDenied($pending);
             }
             if ($pending->isPending()) {
-                throw new ApprovalRequired($pending);
-            }
-            if ($pending->status === OdkeyApproval::DENIED && $pending->decided_at?->gt(now()->subSeconds(30))) {
-                throw new ApprovalDenied($pending);
+                $waiting ??= $pending;
+            } elseif ($pending->status === OdkeyApproval::DENIED && $pending->decided_at?->gt(now()->subSeconds(30))) {
+                $denied ??= $pending;
             }
         }
+        if ($denied !== null) {
+            throw new ApprovalDenied($denied);
+        }
+        if ($waiting !== null) {
+            throw new ApprovalRequired($waiting);
+        }
 
-        throw new ApprovalRequired($this->ask($owner, $action, $hash, $summary, $policy, $ttl));
+        return $this->askOnce($owner, $action, $hash, $summary, $policy, $ttl);
+    }
+
+    /** The requests still waiting for this action with this data, newest first. */
+    private function waiting(Model $owner, string $action, string $hash, string $policy)
+    {
+        return $this->approvals($owner, $action)->where('payload_hash', $hash)->where('policy', $policy)
+            ->where('status', OdkeyApproval::PENDING)->latest()->latest('id');
+    }
+
+    /** Asks the iPhone, one press at a time: a second one meanwhile waits and gets the same request. */
+    private function askOnce(Model $owner, string $action, string $hash, string $summary, string $policy, int $ttl): OdkeyApproval
+    {
+        $ask = function () use ($owner, $action, $hash, $summary, $policy, $ttl) {
+            if ($granted = $this->spend($owner, $action, $hash, $policy)) {
+                return $granted;
+            }
+
+            throw new ApprovalRequired($this->waiting($owner, $action, $hash, $policy)->where('expires_at', '>', now())->first()
+                ?? $this->ask($owner, $action, $hash, $summary, $policy, $ttl));
+        };
+
+        $store = $this->cache->getStore();
+        if (! $store instanceof LockProvider) {
+            return $ask();
+        }
+
+        try {
+            // Longer than one call to the relay takes to give up.
+            return $store->lock($this->askLockKey($owner, $action, $hash, $policy), 60)->block(20, $ask);
+        } catch (LockTimeoutException $e) {
+            throw new RelayError('Another request for this same action is still being sent. Try again.', previous: $e);
+        }
+    }
+
+    /** @internal */
+    public function askLockKey(Model $owner, string $action, string $hash, string $policy): string
+    {
+        return 'odkey:ask:'.hash('sha256', implode("\n", [$owner->getMorphClass(), $owner->getKey(), $action, $hash, $policy]));
     }
 
     /** True when this action can run now (and spends a `once` approval). Never asks the iPhone. */
     public function granted(Model $owner, string $action, mixed $payload, ?string $policy = null): bool
     {
+        try {
+            if ($this->isReleased($owner)) {
+                return true;
+            }
+        } catch (AccessBlocked) {
+            return false;
+        }
+
         return $this->spend($owner, $action, Wire::payloadHash($payload), $policy ?? $this->config['policy']) !== null;
     }
 
@@ -290,7 +432,17 @@ class Odkey
 
     private function fetchAnswer(OdkeyApproval $approval): OdkeyApproval
     {
-        $response = $this->relay()->send('GET', '/v1/requests/'.$approval->id.'/response?wait=0');
+        try {
+            $response = $this->relay()->send('GET', '/v1/requests/'.$approval->id.'/response?wait=0');
+            if ($response->status() === 200 && ! is_array($response->json())) {
+                throw new RelayError('Something that is not the odkey relay answered for it.');
+            }
+        } catch (RelayError $e) {
+            // Still pending, as below.
+            report($e);
+
+            return $approval;
+        }
 
         if ($response->status() === 204) {
             if ($approval->expires_at->lt(now()->subSeconds(30))) {
@@ -301,7 +453,8 @@ class Odkey
         }
 
         if ($response->status() !== 200) {
-            if (in_array($response->status(), [404, 410], true)) {
+            // Refused for good, or gone: the person asks again if it still matters.
+            if (in_array($response->status(), [404, 410], true) || AccessBlocked::fromRelay($response) !== null) {
                 $this->settle($approval, ['status' => OdkeyApproval::EXPIRED, 'decided_at' => now()]);
             } else {
                 // Still pending: the next refresh asks again. Reported, so an outage is seen.
@@ -314,13 +467,13 @@ class Odkey
         $answer = $response->json();
         $decision = $answer['decision'] ?? null;
         $ttl = isset($answer['ttl_granted']) ? (int) $answer['ttl_granted'] : null;
-        $device = $approval->device;
+        $device = $approval->device()->active()->first(); // one removed meanwhile can't answer
 
         $valid = ($answer['request_id'] ?? null) === $approval->id
             && in_array($decision, [OdkeyApproval::APPROVED, OdkeyApproval::DENIED], true)
             && ($decision === OdkeyApproval::DENIED || ($ttl !== null && $ttl >= 1 && $ttl <= $approval->ttl_requested))
             && $device !== null
-            && Signature::verify(Wire::response($approval->id, $decision, $decision === OdkeyApproval::APPROVED ? $ttl : null),
+            && Signature::verify($this->answerText($approval, $decision, $decision === OdkeyApproval::APPROVED ? $ttl : null),
                 $answer['response_signature'] ?? null, $device->public_key);
 
         if (! $valid) {
@@ -338,6 +491,14 @@ class Odkey
         ]);
 
         return $approval;
+    }
+
+    /** A sealed request only takes the answer that names this app: the older text says nothing about whose it is. */
+    private function answerText(OdkeyApproval $approval, string $decision, ?int $ttl): string
+    {
+        return $approval->sealed_hash === null
+            ? Wire::response($approval->id, $decision, $ttl)
+            : Wire::actionAnswer($approval->id, $this->serviceId(), $approval->sealed_hash, $decision, $ttl);
     }
 
     /** Records a decision only on an approval that is still pending, then reloads it. */
@@ -362,7 +523,9 @@ class Odkey
     /** A usable approval for this action: a `once` one is marked spent in the same statement. */
     private function spend(Model $owner, string $action, string $hash, string $policy): ?OdkeyApproval
     {
-        $query = $this->approvals($owner, $action)->where('status', OdkeyApproval::APPROVED)->where('approved_until', '>', now());
+        // Only from an iPhone still linked: this also covers one removed before removal ended its approvals.
+        $query = $this->approvals($owner, $action)->where('status', OdkeyApproval::APPROVED)->where('approved_until', '>', now())
+            ->whereHas('device', fn ($device) => $device->active());
 
         if ($policy === OdkeyApproval::WINDOW) {
             return $query->where('policy', OdkeyApproval::WINDOW)->orderByDesc('approved_until')->first();
@@ -379,9 +542,70 @@ class Odkey
         return null;
     }
 
+    /**
+     * What is being asked, sealed for this iPhone. The relay only carries it.
+     *
+     * @return array<string, mixed>
+     */
+    private function contents(Model $owner, OdkeyDevice $device, string $id, string $action, string $hash, string $summary): array
+    {
+        if ($box = $this->box($owner, $device)) {
+            return ['action_format' => 2, 'sealed_details' => Seal::seal(Wire::actionDetails([
+                'action' => $action,
+                'summary' => $summary,
+                'account' => method_exists($owner, 'odkeyAccountLabel') ? $owner->odkeyAccountLabel() : null,
+                'payload_hash' => $hash,
+            ]), $box, $id, Seal::ACTION_INFO)];
+        }
+
+        if ($this->config['require_encryption'] ?? false) {
+            throw new RelayError('This iPhone can\'t receive encrypted requests yet. Update the odkey app on it, open it once and try again.');
+        }
+
+        // An older odkey app: the relay can read this, so the account label stays out. The iPhone shows
+        // the one it got from the link QR, which it finds by `subject`.
+        return ['action' => $action, 'summary' => $summary, 'payload_hash' => $hash];
+    }
+
+    /** The iPhone's box key. One linked before its app could open sealed requests is looked up until it can. */
+    private function box(Model $owner, OdkeyDevice $device): ?string
+    {
+        if ($device->box_public_key !== null) {
+            return $device->box_public_key;
+        }
+
+        $response = $this->relay()->send('GET', '/v1/service-links?subject='.rawurlencode($this->subject($owner)));
+        $link = $response->successful() ? collect($response->json('links'))->firstWhere('id', $device->link_id) : null;
+        $box = is_array($link) ? $this->verifiedBox($link, $device->iphone_id, $device->public_key) : null;
+        if ($box !== null) {
+            $device->forceFill(['box_public_key' => $box])->save();
+        }
+
+        return $box;
+    }
+
+    /**
+     * The box key in a link, only when that iPhone's identity key signed it: the relay can't swap it.
+     *
+     * @param  array<string, mixed>  $link
+     */
+    private function verifiedBox(array $link, string $iphoneId, string $identityPublicKey): ?string
+    {
+        $box = $link['box_public_key'] ?? null;
+        if ($box === null) {
+            return null;
+        }
+        if (! Signature::isValidPublicKey($box) || ! Signature::verify(Wire::box($iphoneId, $box), $link['box_signature'] ?? null, $identityPublicKey)) {
+            throw new RelayError('The iPhone encryption key did not match the iPhone. Nothing was sent.');
+        }
+
+        return $box;
+    }
+
     /** Sends the request to the person's newest linked iPhone. */
     private function ask(Model $owner, string $action, string $hash, string $summary, string $policy, int $ttl): OdkeyApproval
     {
+        $summary = Str::limit($summary, 497);
         foreach ($this->devices($owner) as $device) {
             $id = (string) Str::ulid();
             $expiresAt = now()->addSeconds(min(60, (int) $this->config['request_ttl']))->startOfSecond();
@@ -394,13 +618,9 @@ class Odkey
                 'expires_at' => $expiresAt->toIso8601ZuluString(),
                 'body' => [
                     'subject' => $this->subject($owner),
-                    'action' => $action,
-                    'summary' => Str::limit($summary, 497),
-                    'account' => method_exists($owner, 'odkeyAccountLabel') ? $owner->odkeyAccountLabel() : null,
-                    'payload_hash' => $hash,
                     'policy' => $policy,
                     'ttl_requested' => $ttl,
-                ],
+                ] + $this->contents($owner, $device, $id, $action, $hash, $summary),
             ];
             $envelope['signature'] = $this->key()->sign(Wire::request($envelope));
 
@@ -408,12 +628,12 @@ class Odkey
 
             if ($response->status() === 422 && $response->json('error') === 'recipient_not_linked') {
                 // Removed on the iPhone: forget it here and try the next one.
-                $device->forceFill(['revoked_at' => now()])->save();
+                $this->revoke($device);
 
                 continue;
             }
             if ($response->status() !== 201) {
-                throw RelayError::from($response);
+                throw $this->relayFailure($response);
             }
 
             return OdkeyApproval::create([
@@ -423,7 +643,8 @@ class Odkey
                 'device_id' => $device->id,
                 'action' => $action,
                 'payload_hash' => $hash,
-                'summary' => $envelope['body']['summary'],
+                'sealed_hash' => isset($envelope['body']['sealed_details']) ? hash('sha256', $envelope['body']['sealed_details']) : null,
+                'summary' => $summary,
                 'policy' => $policy,
                 'ttl_requested' => $ttl,
                 'status' => OdkeyApproval::PENDING,
@@ -432,6 +653,11 @@ class Odkey
         }
 
         throw new NoDeviceLinked;
+    }
+
+    private function relayFailure(Response $response): AccessBlocked|RelayError
+    {
+        return AccessBlocked::fromRelay($response) ?? RelayError::from($response);
     }
 
     private function linkCacheKey(string $code): string

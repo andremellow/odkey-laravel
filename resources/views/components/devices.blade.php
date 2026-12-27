@@ -29,6 +29,7 @@
         expired: @json(__('The code expired. Try again.')),
         remove: @json(__('Remove')),
         check: @json(__('check code')),
+        preparing: @json(__('Preparing your access. This takes a few seconds…')),
         failed: @json(__('Something went wrong. Try again.')),
     };
 
@@ -55,6 +56,18 @@
                 if (a.status === 'approved' || a.status === 'consumed') { status(''); return true; }
                 if (a.status !== 'pending') { status(t.denied); return false; }
             }
+        }
+
+        // True once the person can link; otherwise says why not. Gives up after a minute.
+        async function waitUntilReady(answer) {
+            for (let i = 0; i < 30 && answer.reason === 'pending'; i++) {
+                status(t.preparing);
+                await sleep(2000);
+                answer = await (await call('GET', '/person')).json();
+                if (answer.ready) { status(''); return true; }
+            }
+            status(answer.message || (answer.error === 'odkey_approval_denied' ? t.denied : t.failed));
+            return false;
         }
 
         async function list() {
@@ -97,6 +110,11 @@
                     const res = await call('POST', '/links');
                     if (res.status === 428) {
                         if (!(await waitFor((await res.json()).approval, t.approveLink))) return;
+                        continue;
+                    }
+                    if (res.status === 403) {
+                        // An app in the ODKey Control Center: the relay may still be learning about this person.
+                        if (!(await waitUntilReady(await res.json()))) return;
                         continue;
                     }
                     if (!res.ok) { status(t.failed); return; }

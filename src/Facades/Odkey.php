@@ -15,6 +15,14 @@ use Illuminate\Support\Facades\Facade;
  * @method static \Illuminate\Database\Eloquent\Collection devices(\Illuminate\Database\Eloquent\Model $owner)
  * @method static bool hasDevice(\Illuminate\Database\Eloquent\Model $owner)
  * @method static array register()
+ * @method static bool isConnected()
+ * @method static array service()
+ * @method static \Odkey\Laravel\Models\OdkeyPerson|null person(\Illuminate\Database\Eloquent\Model $owner)
+ * @method static \Odkey\Laravel\Models\OdkeyPerson registerPerson(\Illuminate\Database\Eloquent\Model $owner)
+ * @method static \Odkey\Laravel\Models\OdkeyPerson cancelPerson(\Illuminate\Database\Eloquent\Model $owner)
+ * @method static \Odkey\Laravel\Models\OdkeyPerson stopRequiring(\Illuminate\Database\Eloquent\Model $owner, \Illuminate\Database\Eloquent\Model $by)
+ * @method static void replacePhone(\Illuminate\Database\Eloquent\Model $owner, \Illuminate\Database\Eloquent\Model $by)
+ * @method static \Odkey\Laravel\Models\OdkeyPerson|null refreshPerson(\Illuminate\Database\Eloquent\Model $owner)
  *
  * @see \Odkey\Laravel\Odkey
  */

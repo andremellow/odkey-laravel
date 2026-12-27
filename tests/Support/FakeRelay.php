@@ -3,6 +3,7 @@
 namespace Odkey\Laravel\Tests\Support;
 
 use GuzzleHttp\Promise\PromiseInterface;
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
@@ -26,6 +27,15 @@ final class FakeRelay
 
     public string $iphonePublicKey;
 
+    /** The iPhone's box key. */
+    public \OpenSSLAsymmetricKey $boxKey;
+
+    /** False: an iPhone whose odkey app is too old to open sealed requests. */
+    public bool $opensSealed = true;
+
+    /** A box key the relay swapped in, or null. */
+    public ?string $swappedBox = null;
+
     public string $iphoneId = 'iphone-test';
 
     public ?array $lastQr = null;
@@ -33,10 +43,46 @@ final class FakeRelay
     /** Every call fails, as during a relay outage. */
     public bool $down = false;
 
+    /** What comes instead of the relay: 'nothing' (off, or hanging) or 'page' (a 200 from something in between). */
+    public ?string $instead = null;
+
+    /** The 403 of a managed service: service_suspended or person_not_allowed. Unlinking always works. */
+    public ?string $refuses = null;
+
     public function __construct()
     {
         $this->iphoneKey = openssl_pkey_new(['ec' => ['curve_name' => 'prime256v1']]);
-        $this->iphonePublicKey = preg_replace('/-----[^-]+-----|\s+/', '', openssl_pkey_get_details($this->iphoneKey)['key']);
+        $this->iphonePublicKey = self::spki($this->iphoneKey);
+        $this->boxKey = openssl_pkey_new(['ec' => ['curve_name' => 'prime256v1']]);
+    }
+
+    /** What the relay says about the iPhone's box key. */
+    private function box(): array
+    {
+        if (! $this->opensSealed) {
+            return [];
+        }
+        $box = self::spki($this->boxKey);
+        openssl_sign(Wire::box($this->iphoneId, $box), $signature, $this->iphoneKey, OPENSSL_ALGO_SHA256);
+
+        return ['box_public_key' => $this->swappedBox ?? $box, 'box_signature' => base64_encode($signature)];
+    }
+
+    public static function spki(\OpenSSLAsymmetricKey $key): string
+    {
+        return preg_replace('/-----[^-]+-----|\s+/', '', openssl_pkey_get_details($key)['key']);
+    }
+
+    /** Opens a sealed request the way the iPhone does. */
+    public function open(array $envelope): array
+    {
+        $blob = base64_decode($envelope['body']['sealed_details'], true);
+        $once = base64_encode(hex2bin('3059301306072a8648ce3d020106082a8648ce3d030107034200').substr($blob, 0, 65));
+        $shared = openssl_pkey_derive("-----BEGIN PUBLIC KEY-----\n".chunk_split($once, 64, "\n")."-----END PUBLIC KEY-----\n", $this->boxKey);
+        $key = hash_hkdf('sha256', $shared, 32, 'odkey-action-v1', $envelope['id']);
+        $plain = openssl_decrypt(substr($blob, 77, -16), 'aes-256-gcm', $key, OPENSSL_RAW_DATA, substr($blob, 65, 12), substr($blob, -16), $envelope['id']);
+
+        return json_decode($plain, true, flags: JSON_THROW_ON_ERROR) + ['size' => strlen($plain)];
     }
 
     public static function install(): self
@@ -49,6 +95,10 @@ final class FakeRelay
 
     public function handle(Request $request): PromiseInterface
     {
+        if ($this->instead !== null) {
+            return $this->instead === 'page' ? Http::response('<html>Sign in to this network</html>')
+                : throw new ConnectionException('Connection refused');
+        }
         if ($this->down) {
             return Http::response(['error' => 'down'], 503);
         }
@@ -65,9 +115,15 @@ final class FakeRelay
             return Http::response(['error' => 'invalid_signature'], 401);
         }
 
+        if ($this->refuses !== null && $request->method() !== 'DELETE') {
+            return Http::response(['error' => $this->refuses], 403);
+        }
+
         return match (true) {
             $request->method() === 'POST' && $path === '/v1/services' => $this->register($json),
             $request->method() === 'GET' && str_starts_with($path, '/v1/service-links/by-code/') => $this->byCode($id, rawurldecode(substr($path, 26))),
+            $request->method() === 'GET' && $path === '/v1/service-links' => Http::response(['links' => array_values(array_map(
+                fn ($l) => $l['wire'] + $this->box(), array_filter($this->links, fn ($l) => ! $l['revoked'] && $l['service_id'] === $id)))]),
             $request->method() === 'DELETE' && str_starts_with($path, '/v1/service-links/') => $this->unlinkLink(substr($path, 18)),
             $request->method() === 'POST' && $path === '/v1/requests' => $this->store($id, $json),
             $request->method() === 'GET' && preg_match('#^/v1/requests/([^/]+)/response$#', $path, $m) === 1 => $this->answer($m[1]),
@@ -86,7 +142,7 @@ final class FakeRelay
     {
         foreach ($this->links as $link) {
             if ($link['service_id'] === $serviceId && $link['code'] === $code && ! $link['revoked']) {
-                return Http::response($link['wire']);
+                return Http::response($link['wire'] + $this->box());
             }
         }
 
@@ -165,7 +221,11 @@ final class FakeRelay
         $this->links[$linkId]['revoked'] = true;
     }
 
-    public function decide(string $requestId, string $decision, ?int $ttl = null, ?string $overrideSignature = null): void
+    /**
+     * `$answeredTo`: the person answered this for another app and the relay passes it on as ours.
+     * `$oldAnswer`: the same, with the text that doesn't name the app.
+     */
+    public function decide(string $requestId, string $decision, ?int $ttl = null, ?string $overrideSignature = null, ?string $answeredTo = null, bool $oldAnswer = false): void
     {
         $envelope = $this->requests[$requestId];
         $service = $this->services[$envelope['from']];
@@ -174,7 +234,11 @@ final class FakeRelay
         }
 
         $ttl = $decision === 'approved' ? ($ttl ?? $envelope['body']['ttl_requested']) : null;
-        openssl_sign(Wire::response($requestId, $decision, $ttl), $signature, $this->iphoneKey, OPENSSL_ALGO_SHA256);
+        $sealed = $envelope['body']['sealed_details'] ?? null;
+        $text = $sealed === null || $oldAnswer
+            ? Wire::response($requestId, $decision, $ttl)
+            : Wire::actionAnswer($requestId, $answeredTo ?? $envelope['from'], hash('sha256', $sealed), $decision, $ttl);
+        openssl_sign($text, $signature, $this->iphoneKey, OPENSSL_ALGO_SHA256);
 
         $this->answers[$requestId] = array_filter([
             'request_id' => $requestId, 'decision' => $decision, 'ttl_granted' => $ttl,

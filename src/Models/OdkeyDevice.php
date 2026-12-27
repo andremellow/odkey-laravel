@@ -15,6 +15,7 @@ use Illuminate\Support\Carbon;
  * @property string $iphone_id
  * @property string|null $name
  * @property string $public_key
+ * @property string|null $box_public_key
  * @property string $short_code
  * @property Carbon $linked_at
  * @property Carbon|null $revoked_at
@@ -27,7 +28,7 @@ class OdkeyDevice extends Model
 
     protected function casts(): array
     {
-        return ['linked_at' => 'datetime', 'revoked_at' => 'datetime'];
+        return ['linked_at' => 'datetime', 'revoked_at' => 'datetime', 'unlink_pending' => 'boolean'];
     }
 
     public function owner(): MorphTo
