@@ -7,14 +7,34 @@ The app has **one** odkey identity (a P-256 key in `.env`), the same for every u
 their iPhone once; the app stores that iPhone's **public** key and checks every approval with it. The
 relay in the middle only routes messages: it can't approve anything.
 
+## Who does what
+
+**Your app manages everything: who approves, their iPhones and what is protected.** People do it all on pages of
+your app, signed in as they already are. odkey has no page where they register or scan.
+
+| Who | Where | What |
+|---|---|---|
+| The company's owner | [ODKey Control Center](https://app.odkey.dev) | Creates the app once, copies the install command, sees how many seats are used |
+| A developer | Your app's code | Runs the install command and builds [the three parts below](#what-you-build) |
+| An administrator of your app | A page of **your app** | Chooses who approves, cancels them, and replaces a lost iPhone |
+| Each person who approves | A page of **your app**, signed in | Scans the QR on it with the odkey app on their iPhone, once |
+| The same person, later | Their iPhone | Approves or denies each request |
+
+In this order: create the app in the Control Center, install, build the three parts, register a person, and that person
+scans. Before the parts exist there is nothing to scan.
+
+- **Nobody scans on odkey's site or in the Control Center.** The QR exists only on the page of your app that has
+  `<x-odkey::devices />`, and is made for the person signed in there.
+- **People who approve have no ODKey account**, password or invitation. They need the odkey app from the App Store.
+- The Control Center doesn't list people by name and can't add them. It only knows an opaque id.
+
+> **If you are a coding agent:** don't send the person you work for to odkey's site to scan. Build the three parts,
+> then tell them which page of their own app to open.
+
 ## Install
 
-> **Installing with a code is not open yet.** The ODKey Control Center doesn't give codes for now, so use
-> [Without the ODKey Control Center](#without-the-odkey-control-center). What this page says about codes and
-> about managing people is for when it opens.
-
-With a service created in the ODKey Control Center, which counts seats and lets you manage people from your own
-system:
+With an app created in the ODKey Control Center, which counts seats and lets you manage people from your own
+system. It gives you these commands with the code in them:
 
 ```bash
 composer require odkey/laravel
@@ -24,7 +44,11 @@ php artisan odkey:install <code>
 
 The code works once and for an hour. The key is made
 on your server and kept in the database, encrypted with `APP_KEY`: nobody sees it, and there is nothing
-to copy to the environment. Then see [Manage people](#manage-people).
+to copy to the environment. Then [build the three parts](#what-you-build).
+
+> **Not everything works yet.** Installing with a code and registering people work. Linking an iPhone in an app
+> installed with a code waits for an update of the relay: until then the page says "Preparing your access" and
+> shows no QR. Build and test the rest meanwhile; there is nothing to fix in your app.
 
 - Run the command once per environment, on one server. Restart queue workers and Octane afterwards.
 - The app's scheduler must be running (`php artisan schedule:run` every minute). It runs `odkey:sync`,
@@ -35,7 +59,8 @@ to copy to the environment. Then see [Manage people](#manage-people).
 
 ### Without the ODKey Control Center
 
-The way that works today, and the one of every app installed so far:
+For an app that isn't in the Control Center. There are no seats and nobody to register: whoever can open the page
+with the QR can link their iPhone, so skip the first of the three parts.
 
 ```bash
 composer require odkey/laravel
@@ -81,7 +106,9 @@ Then, once the app runs with these values: `php artisan odkey:register`.
 Packages installed in the app that use odkey (for example `andremellow/laravel-feedback`) share this one
 identity: install once, in the app.
 
-Add the trait to the model that signs in:
+## What you build
+
+First add the trait to the model that signs in:
 
 ```php
 use Odkey\Laravel\Concerns\HasOdkeyDevices;
@@ -92,20 +119,191 @@ class User extends Authenticatable
 }
 ```
 
-## Link an iPhone
+### 1. A screen where your administrators choose who approves
 
-Put the devices screen where the person manages their security (it needs the `web` and `auth`
-middleware, like the rest of that page):
+Usually buttons on the page of a user. odkey doesn't know who is an administrator: protect these routes yourself.
+
+```php
+// app/Http/Controllers/OdkeyPeopleController.php
+namespace App\Http\Controllers;
+
+use App\Models\User;
+use Illuminate\Http\Request;
+use Odkey\Laravel\Exceptions\ApprovalDenied;
+use Odkey\Laravel\Exceptions\NoDeviceLinked;
+use Odkey\Laravel\Facades\Odkey;
+
+class OdkeyPeopleController
+{
+    /** Takes a seat. From now on this person can scan the QR on their own page. */
+    public function store(User $user)
+    {
+        $person = Odkey::registerPerson($user); // no seat free: answers 409 by itself
+
+        return response()->json(['state' => $person->state, 'pending' => $person->pending]);
+    }
+
+    /** Blocks them at once, forgets their iPhones and gives the seat back. Also call it before deleting a user. */
+    public function destroy(User $user)
+    {
+        Odkey::cancelPerson($user);
+
+        return response()->json(['state' => 'cancelled']);
+    }
+
+    /** Lost iPhone. The administrator approves on their own: answers 428 until then. */
+    public function replacePhone(Request $request, User $user)
+    {
+        try {
+            Odkey::replacePhone($user, by: $request->user());
+        } catch (ApprovalDenied|NoDeviceLinked $e) {
+            return response()->json(['message' => $e->getMessage()], 403);
+        }
+
+        return response()->json(['message' => 'The old iPhone is cut. Now the person scans the QR again.']);
+    }
+}
+```
+
+```php
+// routes/web.php
+use App\Http\Controllers\OdkeyPeopleController;
+
+Route::middleware(['auth', 'can:manage-users'])->group(function () { // your own rule for administrators
+    Route::post('/users/{user}/odkey', [OdkeyPeopleController::class, 'store']);
+    Route::delete('/users/{user}/odkey', [OdkeyPeopleController::class, 'destroy']);
+    Route::post('/users/{user}/odkey/new-phone', [OdkeyPeopleController::class, 'replacePhone']);
+});
+```
+
+- To show where each person is: `Odkey::person($user)?->state` (`new`, `registered`, `cancelled`, `released`, or null
+  for someone never registered) and `Odkey::hasDevice($user)`.
+- The first administrator has nobody to register them: `php artisan odkey:person register <user id>`, on the server.
+- **Don't register someone just because they opened their own page.** Whoever stole a password could then link their
+  own iPhone. Let an administrator do it, or a rule that already ran before.
+
+### 2. A page where each person links their iPhone
+
+Where they manage their account, behind your sign-in:
 
 ```blade
 <x-odkey::devices />
 ```
+
+That is the whole page: it makes the QR, waits for the scan, lists the iPhones and removes them. In a Livewire
+component put it inside `<div wire:ignore>`. Without Blade, build it on [the routes it uses](#link-an-iphone).
+
+### 3. The actions that need an approval
+
+On a route, with nothing to change in the controller:
+
+```php
+Route::delete('/projects/{project}', DestroyProject::class)
+    ->middleware(['auth', 'odkey.approve:projects.delete,once,300']);
+```
+
+It answers `428` until the iPhone approves, so the page has to wait and send the same request again. This does it, also
+for replacing a phone:
+
+```js
+async function withApproval(url, options, onWaiting) {
+    for (;;) {
+        const response = await fetch(url, options);
+        if (response.status !== 428) return response;
+
+        let { approval } = await response.json();
+        onWaiting(approval); // show "Approve on your iPhone"
+        while (approval.status === 'pending') {
+            await new Promise((resolve) => setTimeout(resolve, 2000));
+            approval = await (await fetch('/odkey/approvals/' + approval.id, { headers: { Accept: 'application/json' } })).json();
+        }
+        if (approval.status !== 'approved') throw new Error('Not approved on the iPhone.');
+    }
+}
+```
+
+In Livewire, call the same method again while it waits:
+
+```php
+// app/Livewire/DeleteProject.php
+namespace App\Livewire;
+
+use App\Models\Project;
+use Livewire\Attributes\Locked;
+use Livewire\Component;
+use Odkey\Laravel\Exceptions\AccessBlocked;
+use Odkey\Laravel\Exceptions\ApprovalDenied;
+use Odkey\Laravel\Exceptions\ApprovalRequired;
+use Odkey\Laravel\Exceptions\NoDeviceLinked;
+use Odkey\Laravel\Facades\Odkey;
+
+class DeleteProject extends Component
+{
+    #[Locked]
+    public Project $project;
+
+    #[Locked]
+    public bool $waiting = false;
+
+    public function delete(): void
+    {
+        // Check here that this person may delete it: an approval doesn't replace your own rules.
+        $this->waiting = false;
+        try {
+            Odkey::authorize(auth()->user(), 'projects.delete', ['project' => $this->project->id], "Delete {$this->project->name}");
+        } catch (ApprovalRequired) {
+            $this->waiting = true;
+
+            return;
+        } catch (ApprovalDenied|NoDeviceLinked|AccessBlocked $e) {
+            $this->addError('odkey', $e->getMessage());
+
+            return;
+        }
+
+        $this->project->delete();
+        $this->redirect('/projects');
+    }
+
+    public function render(): string
+    {
+        return <<<'BLADE'
+            <div>
+                <button wire:click="delete">Delete</button>
+                @if ($waiting) <p wire:poll.2s="delete">Approve on your iPhone…</p> @endif
+                @error('odkey') <p role="alert">{{ $message }}</p> @enderror
+            </div>
+            BLADE;
+    }
+}
+```
+
+The rest of this page is the reference.
+
+## Link an iPhone
+
+`<x-odkey::devices />` goes on a page of your app, for the person signed in (it needs the `web` and `auth`
+middleware, like the rest of that page).
 
 It shows a QR the odkey app scans (Settings › Link an app), waits for the link and shows the check code
 both screens must match. The first iPhone is linked on trust, so show this right after a fresh sign-in.
 Linking another iPhone, or removing one, is itself approved by an iPhone already linked. Removing one here
 ends every approval it gave, at once. If the person removes your app inside odkey on the iPhone instead, your app only
 finds out the next time it asks that iPhone, so a `window` approval can last until its time ends.
+
+The routes under it, for a page of your own. All are for the signed-in person, and answer JSON:
+
+| Route | What it does |
+|---|---|
+| `GET /odkey/person` | Can this person link now? `{"ready": true}`, or `ready` false and why |
+| `POST /odkey/links` | Makes a QR: `svg`, `code` and `expires_at` |
+| `GET /odkey/links/{code}` | `{"linked": true, "device": …}` once it was scanned. Ask every 2 seconds |
+| `GET /odkey/devices` | Their iPhones |
+| `DELETE /odkey/devices/{id}` | Removes one, approved on an iPhone |
+| `GET /odkey/approvals/{id}` | How an approval is going |
+
+Their guard is the one of `web`. For another one, publish the config (`--tag=odkey-config`) and change
+`routes.middleware`.
 
 ## Manage people
 
