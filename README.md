@@ -46,9 +46,9 @@ The code works once and for an hour. The key is made
 on your server and kept in the database, encrypted with `APP_KEY`: nobody sees it, and there is nothing
 to copy to the environment. Then [build the three parts](#what-you-build).
 
-> **Not everything works yet.** Installing with a code and registering people work. Linking an iPhone in an app
-> installed with a code waits for an update of the relay: until then the page says "Preparing your access" and
-> shows no QR. Build and test the rest meanwhile; there is nothing to fix in your app.
+> **The odkey app matters.** The App Store still has version 0.5, which links to your app only if that iPhone is
+> also paired with a Mac. From 0.6 on it needs no Mac; that version is still being tested and isn't on the App
+> Store.
 
 - Run the command once per environment, on one server. Restart queue workers and Octane afterwards.
 - The app's scheduler must be running (`php artisan schedule:run` every minute). It runs `odkey:sync`,
@@ -429,11 +429,10 @@ request comes from. `odkey.device.*` is used by this package.
   `consumed`) and until when it can be used.
 
 The relay sees the app's id, an opaque id per person (an HMAC of the user id), the policy and the time
-asked. The action, its data's hash and the summary can also travel encrypted for the person's iPhone, so the
-relay can't read them. That needs an odkey app and a relay that support it, and **the relay in service doesn't
-yet**: for now it sees those three while a request is in transit. The account label is never sent in the clear.
-It starts by itself when both support it. `ODKEY_REQUIRE_ENCRYPTION=true` refuses to ask when it can't
-encrypt, which today means every request.
+asked. The action, its data's hash and the summary travel encrypted for the person's iPhone, so the relay can't
+read them, when their odkey app is 0.6 or newer. With 0.5, the one on the App Store for now, the relay sees those
+three while a request is in transit, until the person updates the app and opens it once. The account label is never
+sent in the clear. `ODKEY_REQUIRE_ENCRYPTION=true` refuses to ask an iPhone that can't get it encrypted.
 
 ## Updating from 0.1
 
