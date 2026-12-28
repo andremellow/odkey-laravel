@@ -4,11 +4,14 @@ use Illuminate\Console\Scheduling\Event;
 use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Http\Client\Factory;
 use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\Blade;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Exceptions;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Str;
 use Odkey\Laravel\Crypto\ServiceKey;
 use Odkey\Laravel\Exceptions\AccessBlocked;
 use Odkey\Laravel\Exceptions\ApprovalRequired;
@@ -597,6 +600,50 @@ function syncTask(): Event
 {
     return collect(app(Schedule::class)->events())->sole(fn ($event) => str_contains((string) $event->command, 'odkey:sync'));
 }
+
+// What developers and their agents read
+
+it('says after installing that people scan on a page of this app', function () {
+    $this->artisan('odkey:install', ['code' => $this->center->newCode()])
+        ->expectsOutputToContain('Nobody scans anything on odkey\'s site')
+        ->expectsOutputToContain('registerPerson')
+        ->expectsOutputToContain('<x-odkey::devices />')
+        ->assertSuccessful();
+});
+
+it('has a README whose screen for administrators works as it is', function () {
+    installApp();
+    $block = fn (string $first) => Str::betweenFirst(file_get_contents(__DIR__.'/../../README.md'), "```php\n$first\n", "\n```");
+    class_exists('App\Models\User') || class_alias(User::class, 'App\Models\User');
+    eval($block('// app/Http/Controllers/OdkeyPeopleController.php'));
+    Route::middleware('web')->group(fn () => eval($block('// routes/web.php')));
+    Gate::define('manage-users', fn (User $user) => $user->is($this->admin));
+
+    $this->actingAs($this->user)->postJson("/users/{$this->user->id}/odkey")->assertForbidden();
+    $this->actingAs($this->admin)->postJson("/users/{$this->user->id}/odkey")->assertOk()->assertExactJson(['state' => 'registered', 'pending' => false]);
+    $phone = ready($this->user);
+
+    $newPhone = "/users/{$this->user->id}/odkey/new-phone";
+    $this->postJson($newPhone)->assertForbidden(); // the administrator has no phone yet
+    ready($this->admin);
+    $approval = $this->postJson($newPhone)->assertStatus(428)->json('approval.id');
+    expect($phone->fresh()->revoked_at)->toBeNull();
+    $this->relay->decide($approval, 'approved');
+    $this->postJson($newPhone)->assertOk();
+    expect(Odkey::hasDevice($this->user))->toBeFalse()->and(Odkey::person($this->user)->state)->toBe('registered');
+
+    $this->deleteJson("/users/{$this->user->id}/odkey")->assertOk();
+    expect(Odkey::person($this->user)->state)->toBe('cancelled');
+
+    $this->center->limit = 0;
+    $this->postJson('/users/'.person('Eva')->id.'/odkey')->assertStatus(409);
+});
+
+it('gives coding agents the same instructions, as they are written', function () {
+    expect(Blade::render(file_get_contents(__DIR__.'/../../resources/boost/guidelines/core.blade.php')))
+        ->toContain('Never send anyone to odkey\'s site', '`<x-odkey::devices />`', 'Odkey::registerPerson($user)')
+        ->not->toContain('verbatim', 'data-odkey-devices');
+});
 
 // The contract's examples
 

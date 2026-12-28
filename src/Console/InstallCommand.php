@@ -64,7 +64,15 @@ class InstallCommand extends Command
         }
         $this->components->info('Wrote ODKEY_SERVICE_ID, ODKEY_SERVICE_NAME and ODKEY_SERVICE_KEY to .env. Keep the key out of the repository; in production put it in the environment.');
 
-        return $this->call('odkey:register');
+        $registered = $this->call('odkey:register');
+        if ($registered === self::SUCCESS) {
+            $this->nextSteps([
+                'A page, behind your sign-in, with <x-odkey::devices />. Each person opens it and scans its QR with the odkey app.',
+                'The actions that need an approval: Odkey::authorize() or the odkey.approve middleware.',
+            ]);
+        }
+
+        return $registered;
     }
 
     /** The service was created in the ODKey Control Center. The key is made here and kept encrypted in the database. */
@@ -98,7 +106,21 @@ class InstallCommand extends Command
         if (OdkeyDevice::active()->exists()) {
             $this->components->info('Some people already have a phone linked. Run php artisan odkey:register-linked to register them in the ODKey Control Center; nobody has to scan again.');
         }
+        $this->nextSteps([
+            'A screen where your administrators choose who approves: Odkey::registerPerson($user), cancelPerson and replacePhone.',
+            'A page, behind your sign-in, with <x-odkey::devices />. Each person opens it and scans its QR with the odkey app.',
+            'The actions that need an approval: Odkey::authorize() or the odkey.approve middleware.',
+        ]);
 
         return self::SUCCESS;
+    }
+
+    /** @param  array<int, string>  $parts */
+    private function nextSteps(array $parts): void
+    {
+        $this->line('  Now build this in your app. Nobody scans anything on odkey\'s site: the QR is on your own page.');
+        $this->components->bulletList($parts);
+        $this->line('  Examples to copy: vendor/odkey/laravel/README.md, "What you build".');
+        $this->newLine();
     }
 }

@@ -9,6 +9,6 @@ class NoDeviceLinked extends RuntimeException
 {
     public function __construct()
     {
-        parent::__construct('Link your iPhone with odkey to do this.');
+        parent::__construct('Link your iPhone on your account page in this app first.');
     }
 }

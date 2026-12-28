@@ -30,7 +30,7 @@ class PersonCommand extends Command
             $done = match ($this->argument('do')) {
                 'register' => $odkey->registerPerson($owner)->pending
                     ? 'The ODKey Control Center did not answer. The registration goes on by itself.'
-                    : 'Registered. Now the person signs in and scans the QR.',
+                    : 'Registered. Now the person signs in to this app and scans the QR on its page with <x-odkey::devices />.',
                 'cancel' => $odkey->cancelPerson($owner)->pending
                     ? 'Blocked here. The ODKey Control Center did not answer; it is told later.'
                     : 'Cancelled. The seat is free.',
@@ -58,6 +58,6 @@ class PersonCommand extends Command
             throw new RuntimeException($owner::class.' '.$owner->getKey().' has no phone linked: nothing was cut. Check the id and --model.');
         }
 
-        return 'The old phones are cut. Now the person signs in and scans the QR.';
+        return 'The old phones are cut. Now the person signs in to this app and scans the QR on its page with <x-odkey::devices />.';
     }
 }
