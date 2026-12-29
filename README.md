@@ -439,3 +439,7 @@ sent in the clear. `ODKEY_REQUIRE_ENCRYPTION=true` refuses to ask an iPhone that
 Run `php artisan migrate` **in the same deploy** as the update. Until it runs, asking for an approval fails:
 nothing passes, but nobody can approve either. Nobody has to link their iPhone again, and nothing changes in how
 the app is installed. An app on `^0.1` doesn't get this version by itself: ask for `^0.2`.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
