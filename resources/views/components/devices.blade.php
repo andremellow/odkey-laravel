@@ -1,31 +1,32 @@
 {{--
-    <x-odkey::devices />  — the signed-in person's iPhones: link one (QR), see the check code, remove one.
+    <x-odkey::devices />  — the signed-in person's phones: link one (QR), see the check code, remove one.
     Plain HTML and a small script, so it works with or without Livewire. Style it with the classes below.
 --}}
 @php($prefix = '/'.trim(config('odkey.routes.prefix'), '/'))
 <div class="odkey-devices" data-odkey-devices data-prefix="{{ $prefix }}" data-csrf="{{ csrf_token() }}">
     <ul class="odkey-devices__list" data-list></ul>
-    <p class="odkey-devices__empty" data-empty hidden>{{ __('No iPhone linked yet. Sensitive actions will ask the iPhone you link here.') }}</p>
+    <p class="odkey-devices__empty" data-empty hidden>{{ __('No phone linked yet. Sensitive actions will ask the phone you link here.') }}</p>
 
     <div class="odkey-devices__link" data-link hidden>
-        <p>{{ __('Open odkey on your iPhone, go to Settings › Link an app, and scan this code.') }}</p>
+        <p>{{ __('Open odkey on your phone, go to Settings › Link an app, and scan this code.') }}</p>
         <div class="odkey-devices__qr" data-qr></div>
         <p class="odkey-devices__hint" data-hint></p>
     </div>
 
     <p class="odkey-devices__status" data-status role="status"></p>
 
-    <button type="button" class="odkey-devices__button" data-start>{{ __('Link an iPhone') }}</button>
+    <button type="button" class="odkey-devices__button" data-start>{{ __('Link a phone') }}</button>
 </div>
 
 @once
 <script>
 (() => {
     const t = {
-        approveLink: @json(__('Approve on your linked iPhone to add another one…')),
-        approveRemove: @json(__('Approve on your iPhone to remove it…')),
-        denied: @json(__('Denied on the iPhone.')),
-        linked: @json(__('Linked. Check that the iPhone shows the same code:')),
+        approveLink: @json(__('Approve on your linked phone to add another one…')),
+        approveRemove: @json(__('Approve on your phone to remove it…')),
+        denied: @json(__('Denied on the phone.')),
+        linked: @json(__('Linked. Check that the phone shows the same code:')),
+        phone: @json(__('Phone')),
         expired: @json(__('The code expired. Try again.')),
         remove: @json(__('Remove')),
         check: @json(__('check code')),
@@ -46,7 +47,7 @@
         });
         const status = (text) => { $('[data-status]').textContent = text || ''; };
 
-        // Waits for an approval the iPhone has to give; true when approved.
+        // Waits for an approval the phone has to give; true when approved.
         async function waitFor(approval, text) {
             status(text);
             for (;;) {
@@ -79,7 +80,7 @@
             for (const d of devices) {
                 const li = document.createElement('li');
                 li.className = 'odkey-devices__item';
-                li.textContent = (d.name || 'iPhone') + ' · ' + t.check + ' ' + d.short_code + ' ';
+                li.textContent = (d.name || t.phone) + ' · ' + t.check + ' ' + d.short_code + ' ';
                 const button = document.createElement('button');
                 button.type = 'button';
                 button.className = 'odkey-devices__remove';

@@ -4,11 +4,12 @@ namespace Odkey\Laravel\Models;
 
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\MorphTo;
 use Illuminate\Support\Carbon;
 
 /**
- * One approval asked of the person's iPhone. The app keeps the state and spends `once` approvals
+ * One approval asked of the person's phone. The app keeps the state and spends `once` approvals
  * here, so an answer replayed from the relay does nothing.
  *
  * @property string $id
@@ -23,6 +24,7 @@ use Illuminate\Support\Carbon;
  * @property Carbon|null $approved_until
  * @property Carbon|null $decided_at
  * @property Carbon|null $consumed_at
+ * @property int $device_id the phone that answered; until then, the first one asked
  */
 class OdkeyApproval extends Model
 {
@@ -72,6 +74,12 @@ class OdkeyApproval extends Model
         return $this->belongsTo(OdkeyDevice::class, 'device_id');
     }
 
+    /** What each phone got, when more than one was asked. With one phone, none: the approval is its own request. */
+    public function requests(): HasMany
+    {
+        return $this->hasMany(OdkeyApprovalRequest::class, 'approval_id');
+    }
+
     public function isPending(): bool
     {
         return $this->status === self::PENDING && $this->expires_at->isFuture();
@@ -99,7 +107,16 @@ class OdkeyApproval extends Model
             'status' => $this->status === self::PENDING && ! $this->expires_at->isFuture() ? self::EXPIRED : $this->status,
             'expires_at' => $this->expires_at->toIso8601ZuluString(),
             'approved_until' => $this->approved_until?->toIso8601ZuluString(),
-            'device' => $this->device?->name,
+            'device' => $this->answeredBy()?->name,
         ];
+    }
+
+    /** The phone that answered. Before that, the one asked, or null when several were. */
+    private function answeredBy(): ?OdkeyDevice
+    {
+        $this->loadMissing(['device', 'requests']);
+        $unanswered = $this->status === self::PENDING || $this->requests->whereNotNull('decision')->isEmpty();
+
+        return $this->requests->isNotEmpty() && $unanswered ? null : $this->device;
     }
 }

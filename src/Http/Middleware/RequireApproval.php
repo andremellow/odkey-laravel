@@ -12,7 +12,7 @@ use Symfony\Component\HttpFoundation\Response;
 /**
  * `->middleware('odkey.approve:projects.delete,once,300')`
  *
- * The request runs only after the signed-in person's iPhone approved this action with this data
+ * The request runs only after the signed-in person's phone approved this action with this data
  * (route parameters and input, without the CSRF token). Until then: 428 with the approval to watch.
  */
 class RequireApproval

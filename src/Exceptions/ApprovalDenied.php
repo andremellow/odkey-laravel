@@ -10,6 +10,6 @@ class ApprovalDenied extends RuntimeException
     public function __construct(public readonly OdkeyApproval $approval)
     {
         parent::__construct($approval->status === OdkeyApproval::DENIED
-            ? 'Denied on the iPhone.' : 'The approval expired. Ask again.');
+            ? 'Denied on the phone.' : 'The approval expired. Ask again.');
     }
 }

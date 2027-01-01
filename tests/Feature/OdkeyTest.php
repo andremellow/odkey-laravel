@@ -21,25 +21,6 @@ beforeEach(function () {
     $this->user = User::create(['name' => 'Ana', 'email' => 'ana@example.invalid', 'password' => 'x']);
 });
 
-function linkPhone(object $test): OdkeyDevice
-{
-    $session = Odkey::startLink($test->user);
-    $test->relay->scan($session->url);
-
-    return Odkey::completeLink($test->user, $session->code);
-}
-
-/** Runs authorize and returns the pending approval it asked for. */
-function ask(object $test, string $action, mixed $payload, ?string $policy = null, ?int $ttl = null): OdkeyApproval
-{
-    try {
-        Odkey::authorize($test->user, $action, $payload, 'Do it', $policy, $ttl);
-    } catch (ApprovalRequired $e) {
-        return $e->approval;
-    }
-    throw new RuntimeException('expected ApprovalRequired');
-}
-
 it('registers the app with its public key', function () {
     expect($this->relay->services['svc-test'])->name->toBe('Test App')
         ->key->toBe(app(\Odkey\Laravel\Odkey::class)->key()->publicKey());
@@ -83,23 +64,17 @@ it('seals what it asks, so only the iPhone reads it', function () {
         ->payload_hash->toBe(Wire::payloadHash(['id' => 1]))->size->toBe(1024);
 });
 
-it('asks an older iPhone app in the clear, without the account, until it opens sealed requests', function () {
-    $this->relay->opensSealed = false;
+it('asks nothing of a phone that can\'t open encrypted requests, until its app is updated', function () {
+    $this->relay->phone()->opensSealed = false;
     linkPhone($this);
-    ask($this, 'order.refund', ['id' => 1]);
+    expect(fn () => Odkey::authorize($this->user, 'order.refund', ['id' => 1], 'Do it'))->toThrow(RelayError::class,
+        "This phone can't receive encrypted requests yet. Update the odkey app on it, open it once and try again.");
+    expect($this->relay->requests)->toBeEmpty()->and(OdkeyApproval::count())->toBe(0);
 
-    expect($this->relay->latestRequest()['body'])->action->toBe('order.refund')->not->toHaveKey('account')->not->toHaveKey('sealed_details')
-        ->and(json_encode($this->relay->latestRequest()))->not->toContain('ana@example.invalid');
-
-    // The person updated odkey: no new link needed.
-    $this->relay->opensSealed = true;
+    // The person updated odkey and opened it: no new link needed.
+    $this->relay->phone()->opensSealed = true;
     ask($this, 'order.refund', ['id' => 2]);
     expect($this->relay->open($this->relay->latestRequest()))->payload_hash->toBe(Wire::payloadHash(['id' => 2]));
-
-    // From then on the relay can't bring it back to the clear by hiding the key.
-    $this->relay->opensSealed = false;
-    ask($this, 'order.refund', ['id' => 3]);
-    expect($this->relay->latestRequest()['body'])->toHaveKey('sealed_details');
 });
 
 it('refuses an answer the person gave to another app', function (array $given) {
@@ -114,29 +89,26 @@ it('refuses an answer the person gave to another app', function (array $given) {
     'in the older text, which names no app' => [['oldAnswer' => true]],
 ]);
 
-it('accepts the older answer from an older iPhone app', function () {
-    $this->relay->opensSealed = false;
-    linkPhone($this);
-    $approval = ask($this, 'order.refund', ['id' => 1]);
-    $this->relay->decide($approval->id, 'approved');
-
-    expect(Odkey::refresh($approval)->status)->toBe('approved');
-});
-
 it('signs and checks the same answer text as the iPhone', function () {
     expect(Wire::actionAnswer('01J', 'svc-x', 'd', 'approved', 60))->toBe("odkey-action-answer-v1\n01J\nsvc-x\nd\napproved\n60")
         ->and(Wire::actionAnswer('01J', 'svc-x', 'd', 'denied', null))->toBe("odkey-action-answer-v1\n01J\nsvc-x\nd\ndenied\n");
 });
 
-it('sends nothing in the clear when encryption is required', function () {
-    config(['odkey.require_encryption' => true]);
+it('sends nothing in the clear, also in an app that set require_encryption to false', function () {
+    config(['odkey.require_encryption' => false]);
     app()->forgetInstance(\Odkey\Laravel\Odkey::class);
     Odkey::clearResolvedInstances();
-    $this->relay->opensSealed = false;
     linkPhone($this);
+    ask($this, 'order.refund', ['secret' => 'data'], 'window');
+    $this->relay->phone()->opensSealed = false;
+    OdkeyDevice::query()->update(['box_public_key' => null]);
+    expect(fn () => Odkey::authorize($this->user, 'order.cancel', ['id' => 1], 'Do it'))->toThrow(RelayError::class);
 
-    expect(fn () => Odkey::authorize($this->user, 'order.refund', ['id' => 1], 'Do it'))->toThrow(RelayError::class);
-    expect($this->relay->requests)->toBeEmpty();
+    $sent = implode("\n", [...$this->relay->calls, ...$this->relay->bodies]);
+    expect($this->relay->requests)->toHaveCount(1);
+    foreach (['order.refund', 'order.cancel', 'Do it', 'ana@example.invalid', Wire::payloadHash(['secret' => 'data']), Wire::payloadHash(['id' => 1])] as $text) {
+        expect($sent)->not->toContain($text);
+    }
 });
 
 it('refuses a box key the relay swapped', function () {

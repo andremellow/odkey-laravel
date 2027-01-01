@@ -557,7 +557,8 @@ trait ManagesPeople
             'state' => substr($answer['state'], 0, 16),
             'revision' => $answer['revision'],
             'relay_state' => is_string($answer['relay_state'] ?? null) ? substr($answer['relay_state'], 0, 16) : null,
-            'link_by' => is_string($linkBy) && strtotime($linkBy) !== false ? Carbon::parse($linkBy) : null,
+            // In the timezone of the app, as the database keeps it.
+            'link_by' => is_string($linkBy) && strtotime($linkBy) !== false ? Carbon::parse($linkBy)->setTimezone(now()->getTimezone()) : null,
         ];
     }
 
@@ -565,6 +566,10 @@ trait ManagesPeople
     private function unlinkOnRelay($devices): void
     {
         foreach ($devices->where('unlink_pending', true)->get() as $device) {
+            // Linked again while the others were being told: the relay would end the new link.
+            if (! $device->fresh()?->unlink_pending) {
+                continue;
+            }
             try {
                 $response = $this->relay()->send('DELETE', '/v1/service-links/'.rawurlencode($device->link_id));
                 if ($response->successful() || $response->status() === 404) {

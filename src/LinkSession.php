@@ -6,7 +6,7 @@ use BaconQrCode\Renderer\Image\SvgImageBackEnd;
 use BaconQrCode\Renderer\ImageRenderer;
 use BaconQrCode\Renderer\RendererStyle\RendererStyle;
 use BaconQrCode\Writer;
-use Illuminate\Support\Carbon;
+use Carbon\CarbonInterface;
 
 /**
  * A link QR waiting to be scanned. The pair_secret inside lives in the QR and in the app's cache only.
@@ -16,7 +16,7 @@ final class LinkSession
     public function __construct(
         public readonly string $code,
         public readonly string $url,
-        public readonly Carbon $expiresAt,
+        public readonly CarbonInterface $expiresAt,
     ) {}
 
     public function svg(int $size = 240): string

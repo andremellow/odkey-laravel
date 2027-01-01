@@ -16,7 +16,7 @@ use Odkey\Laravel\Odkey;
  */
 class InstallCommand extends Command
 {
-    protected $signature = 'odkey:install {code? : Install code from the ODKey Control Center} {--name= : Name the iPhone shows (defaults to APP_NAME)} {--force : Replace an existing identity}';
+    protected $signature = 'odkey:install {code? : Install code from the ODKey Control Center} {--name= : Name the phone shows (defaults to APP_NAME)} {--force : Replace an existing identity}';
 
     protected $description = 'Create this app\'s odkey identity (key in .env) and register it on the relay';
 
@@ -27,7 +27,7 @@ class InstallCommand extends Command
         }
 
         if (filled(config('odkey.service.key')) && ! $this->option('force')) {
-            $this->components->info('This app already has an odkey identity ('.config('odkey.service.id').'). Use --force to replace it: every linked iPhone would have to link again.');
+            $this->components->info('This app already has an odkey identity ('.config('odkey.service.id').'). Use --force to replace it: every linked phone would have to link again.');
 
             return self::SUCCESS;
         }

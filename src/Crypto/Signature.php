@@ -3,7 +3,7 @@
 namespace Odkey\Laravel\Crypto;
 
 /**
- * Checks signatures made by an iPhone's identity key (P-256, SPKI DER in base64).
+ * Checks signatures made by a phone's identity key (P-256, SPKI DER in base64).
  */
 final class Signature
 {

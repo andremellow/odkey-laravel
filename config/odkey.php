@@ -1,7 +1,7 @@
 <?php
 
 return [
-    /* The odkey relay. Every iPhone linked to this app talks to the same one. */
+    /* The odkey relay. Every phone linked to this app talks to the same one. */
     'relay_url' => env('ODKEY_RELAY_URL', 'https://relay.odkey.dev'),
 
     /*
@@ -13,7 +13,7 @@ return [
     /*
      * This app's identity on the relay, made by `php artisan odkey:install`. One per app, the same for
      * every user: it only proves the requests come from this app. Approvals are signed by each person's
-     * iPhone and checked here with the public key stored for that person.
+     * phone and checked here with the public key stored for that person.
      */
     'service' => [
         'id' => env('ODKEY_SERVICE_ID'),
@@ -29,21 +29,15 @@ return [
     /* Seconds a link QR stays valid (the relay accepts up to 300). */
     'link_ttl' => 300,
 
-    /* Seconds the person has to answer on the iPhone (the relay keeps a request up to 60). */
+    /* Seconds the person has to answer on the phone (the relay keeps a request up to 60). */
     'request_ttl' => 60,
-
-    /*
-     * Requests are encrypted for the iPhone, so the relay can't read them, when both its odkey app and the
-     * relay support it. Otherwise the action and the summary go in the clear. True refuses to ask instead.
-     */
-    'require_encryption' => env('ODKEY_REQUIRE_ENCRYPTION', false),
 
     /* Defaults for approvals: 'once' (one use) or 'window' (the action, for a while), and for how long. */
     'policy' => 'once',
     'ttl' => 300,
 
     /*
-     * Adding another iPhone, or linking again after the last one was removed, asks an iPhone already
+     * Adding another phone, or linking again after the last one was removed, asks a phone already
      * linked. Without one, the first link is on trust: show it only right after a fresh sign-in.
      */
     'require_approval_to_add_device' => true,

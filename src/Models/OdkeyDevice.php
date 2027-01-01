@@ -8,7 +8,8 @@ use Illuminate\Database\Eloquent\Relations\MorphTo;
 use Illuminate\Support\Carbon;
 
 /**
- * An iPhone one person linked. `public_key` checks that iPhone's answers; it opens nothing.
+ * A phone one person linked. `public_key`, its deciding key, checks that phone's answers; `call_public_key`, its
+ * checking key, only its denials. Neither opens anything.
  *
  * @property int $id
  * @property string $link_id
@@ -16,6 +17,8 @@ use Illuminate\Support\Carbon;
  * @property string|null $name
  * @property string $public_key
  * @property string|null $box_public_key
+ * @property string|null $call_public_key
+ * @property int|null $call_key_issued_at Unix seconds
  * @property string $short_code
  * @property Carbon $linked_at
  * @property Carbon|null $revoked_at
@@ -28,7 +31,7 @@ class OdkeyDevice extends Model
 
     protected function casts(): array
     {
-        return ['linked_at' => 'datetime', 'revoked_at' => 'datetime', 'unlink_pending' => 'boolean'];
+        return ['linked_at' => 'datetime', 'revoked_at' => 'datetime', 'unlink_pending' => 'boolean', 'call_key_issued_at' => 'integer'];
     }
 
     public function owner(): MorphTo

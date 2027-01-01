@@ -343,6 +343,16 @@ it('gives a higher number when this database came from a backup', function () {
         ->and($this->center->people[$subject])->state->toBe('removed')->revision->toBe(10);
 });
 
+it('keeps the day to link a phone by in the timezone of the app', function (string $timezone) {
+    config(['app.timezone' => $timezone]);
+    date_default_timezone_set($timezone);
+    $this->freezeSecond();
+    installApp();
+    $person = Odkey::registerPerson($this->user);
+
+    expect($person->fresh()->link_by->getTimestamp())->toBe(now()->addDays(7)->getTimestamp());
+})->with(['Asia/Tokyo', 'America/Sao_Paulo'])->after(fn () => date_default_timezone_set('UTC'));
+
 it('gives the next number when this one was used for the other state', function () {
     installApp();
     $subject = Odkey::registerPerson($this->user)->subject;
@@ -516,6 +526,102 @@ it('links nothing with a QR the lost phone had approved before it was cut', func
 
     expect(fn () => Odkey::completeLink($this->user, $session->code))->toThrow(AccessBlocked::class)
         ->and(Odkey::hasDevice($this->user))->toBeFalse();
+});
+
+it('links nothing with a code made for an approval of a phone cut just then', function () {
+    installApp();
+    ready($this->user);
+    $asked = rescue(fn () => Odkey::startLink($this->user), fn (ApprovalRequired $e) => $e->approval, report: false);
+    $this->relay->decide($asked->id, 'approved');
+    Odkey::refresh($asked);
+    // An administrator cuts it between the read of its approval and the code.
+    $cut = null;
+    OdkeyApproval::retrieved(function () use (&$cut) {
+        $cut ??= Odkey::cutPhones($this->user);
+    });
+    $session = Odkey::startLink($this->user);
+    OdkeyApproval::flushEventListeners();
+    $this->relay->iphoneId = 'iphone-thief';
+    $this->relay->scan($session->url);
+
+    expect($cut)->toBe(1)
+        ->and(fn () => Odkey::completeLink($this->user, $session->code))->toThrow(AccessBlocked::class)
+        ->and(Odkey::hasDevice($this->user))->toBeFalse();
+});
+
+it('keeps the new link of a phone that was cut with the relay down', function () {
+    installApp();
+    $phone = ready($this->user);
+    $this->relay->down = true;
+    Odkey::cutPhones($this->user);
+    expect($phone->fresh()->unlink_pending)->toBeTrue();
+    $this->relay->down = false;
+
+    $again = ready($this->user);
+    expect($again->id)->toBe($phone->id)->and($again->fresh())->isActive()->toBeTrue()->unlink_pending->toBeFalse()
+        ->and(Odkey::sync())->toBe(0)
+        ->and($this->relay->links[$again->link_id]['revoked'])->toBeFalse();
+});
+
+it('keeps the new link of a phone linked again while the relay is told of another', function () {
+    installApp();
+    $first = ready($this->user);
+    $second = ready($this->admin);
+    $this->relay->down = true;
+    Odkey::cutPhones($this->user);
+    Odkey::cutPhones($this->admin);
+    $this->relay->down = false;
+    $this->relay->meanwhile = function (string $call) use ($first, $second) {
+        if ($call === 'DELETE /v1/service-links/'.$first->link_id) {
+            $second->fresh()->update(['unlink_pending' => false, 'revoked_at' => null]);
+        }
+    };
+    Odkey::sync();
+
+    expect($this->relay->links[$first->link_id]['revoked'])->toBeTrue()
+        ->and($this->relay->links[$second->link_id]['revoked'])->toBeFalse();
+});
+
+it('ends at once what waits on any phone of someone cancelled or cut', function (Closure $end) {
+    installApp();
+    ready($this->user);
+    approved(fn () => Odkey::startLink($this->user));
+    $this->relay->iphoneId = 'iphone-second';
+    ready($this->user);
+    $window = openWindow($this->user);
+    $asked = rescue(fn () => Odkey::authorize($this->user, 'order.refund', [], 'Do it'), fn (ApprovalRequired $e) => $e->approval, report: false);
+    expect($asked->requests()->count())->toBe(2);
+    $end->call($this);
+
+    expect($asked->fresh()->status)->toBe('expired')->and($window->fresh()->status)->toBe('expired')
+        ->and($asked->requests()->whereNull('ended_at')->count())->toBe(0);
+})->with([
+    'cancelled' => [fn () => Odkey::cancelPerson($this->user)],
+    'cut' => [fn () => Odkey::cutPhones($this->user)],
+]);
+
+it('ends at once what waits on the only phone of someone cancelled or cut', function (Closure $end) {
+    installApp();
+    ready($this->user);
+    $asked = rescue(fn () => Odkey::authorize($this->user, 'order.refund', [], 'Do it'), fn (ApprovalRequired $e) => $e->approval, report: false);
+    expect($asked->requests()->count())->toBe(0);
+    $end->call($this);
+
+    expect($asked->fresh()->status)->toBe('expired');
+})->with([
+    'cancelled' => [fn () => Odkey::cancelPerson($this->user)],
+    'cut' => [fn () => Odkey::cutPhones($this->user)],
+]);
+
+it('replaces no phone in an app that is not in the Control Center', function () {
+    siteConfig(['service' => ['id' => 'svc-old', 'name' => 'Old', 'key' => ServiceKey::generate()[0]]]);
+    Odkey::register();
+    linkPhone($this);
+
+    expect(fn () => Odkey::replacePhone($this->user, by: $this->admin))->toThrow(OdkeyNotConfigured::class)
+        ->and(Odkey::hasDevice($this->user))->toBeTrue();
+    $this->artisan('odkey:person', ['do' => 'new-phone', 'id' => $this->user->id, '--model' => User::class])->assertFailed();
+    expect(Odkey::hasDevice($this->user))->toBeTrue();
 });
 
 it('registers and cancels from the server, for the first administrator', function () {

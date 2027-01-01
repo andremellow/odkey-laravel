@@ -46,14 +46,20 @@ final class Wire
         return base64_encode(hash_hmac('sha256', $text, $pairSecret, true));
     }
 
-    /** The iPhone's box key, vouched for by its identity key. */
+    /** The phone's box key, vouched for by its identity key. */
     public static function box(string $iphoneId, string $boxPublicKey): string
     {
         return implode("\n", ['odkey-box-v1', $iphoneId, $boxPublicKey]);
     }
 
+    /** The phone's checking key, vouched for by its identity key. It proves a denial, never an approval. */
+    public static function callKey(string $iphoneId, string $callPublicKey, int $issuedAt): string
+    {
+        return implode("\n", ['odkey-call-key-v1', $iphoneId, $callPublicKey, (string) $issuedAt]);
+    }
+
     /**
-     * What the iPhone shows, as sealed in `sealed_details`. Padded with spaces to a multiple of 1 KiB, so
+     * What the phone shows, as sealed in `sealed_details`. Padded with spaces to a multiple of 1 KiB, so
      * the size says little about the text.
      *
      * @param  array<string, string|null>  $details
@@ -66,7 +72,12 @@ final class Wire
         return json_encode($details + ['pad' => str_repeat(' ', (1024 - $size % 1024) % 1024)], $flags);
     }
 
-    /** @param  array<string, mixed>  $envelope */
+    /**
+     * The second text, of a request in the clear, is here only for the examples shared with the phones:
+     * this package sends none.
+     *
+     * @param  array<string, mixed>  $envelope
+     */
     public static function request(array $envelope): string
     {
         $body = $envelope['body'];
@@ -88,6 +99,7 @@ final class Wire
         ]);
     }
 
+    /** The older answer, which names no app. This package doesn't accept it; see `actionAnswer`. */
     public static function response(string $requestId, string $decision, ?int $ttlGranted): string
     {
         return implode("\n", [
@@ -97,7 +109,7 @@ final class Wire
     }
 
     /**
-     * What the iPhone signs to answer a sealed request. It names this app and the exact request, so an
+     * What the phone signs to answer a sealed request. It names this app and the exact request, so an
      * answer the person gave to another app can't pass for one given to this app.
      */
     public static function actionAnswer(string $requestId, string $serviceId, string $sealedDetailsHash, string $decision, ?int $ttlGranted): string

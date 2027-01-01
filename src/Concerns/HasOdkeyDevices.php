@@ -9,7 +9,7 @@ use Odkey\Laravel\Models\OdkeyDevice;
 use Odkey\Laravel\Models\OdkeyPerson;
 
 /**
- * For the model that signs in (usually User): its linked iPhones and its approvals.
+ * For the model that signs in (usually User): its linked phones and its approvals.
  * Tenancy scopes of the app apply as usual: the SDK only follows this relation.
  */
 trait HasOdkeyDevices
@@ -31,7 +31,7 @@ trait HasOdkeyDevices
     }
 
     /**
-     * Shown on the iPhone next to the app's name, so the person knows which account. It goes in
+     * Shown on the phone next to the app's name, so the person knows which account. It goes in
      * the link QR and inside encrypted requests, so the relay never sees it.
      */
     public function odkeyAccountLabel(): ?string

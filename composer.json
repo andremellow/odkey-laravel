@@ -1,6 +1,6 @@
 {
     "name": "odkey/laravel",
-    "description": "Ask the person's iPhone to approve sensitive actions in a Laravel app, through the odkey relay.",
+    "description": "Ask the person's phone to approve sensitive actions in a Laravel app, through the odkey relay.",
     "type": "library",
     "license": "MIT",
     "keywords": ["laravel", "odkey", "step-up", "approval", "2fa", "iphone"],
